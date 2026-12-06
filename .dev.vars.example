@@ -1,0 +1,19 @@
+# Copy to `.dev.vars` for local testing (DO NOT commit real secrets)
+# Choose MODERATION_PROVIDER: gemini_decisions | openrouter_jev | openai_compat
+
+GEMINI_API_KEY=
+OPENROUTER_API_KEY=
+OPENAI_API_KEY=
+GUARD_ADMIN_TOKEN=change-me-random-token
+ALERT_WEBHOOK_URL=
+
+# Privacy-by-default settings (safe requests leave zero plaintext / zero images on disk)
+CHAT_LOG_ALLOWED=false
+MEDIA_LOG_ALLOWED=false
+LOG_RETENTION_DAYS=3
+IMAGE_RETENTION_DAYS=2
+RISK_WATCH_ENABLED=true
+RISK_WATCH_TTL_SEC=1800
+RISK_WATCH_MAX_FOLLOWUPS=15
+UPSTREAM_BASE_URL=https://api.openai.com
+UPSTREAM_ROUTES_JSON={"openai":"https://api.openai.com","anthropic":"https://api.anthropic.com"}

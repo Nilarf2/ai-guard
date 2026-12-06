@@ -1,0 +1,12 @@
+{
+  "name": "ai-guard",
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Privacy-first multimodal AI API preflight safety gateway for Cloudflare Workers and Node.js",
+  "scripts": {
+    "start:local": "node src/local-server.mjs",
+    "test": "node --test test/guard.test.mjs",
+    "deploy:dry-run": "wrangler deploy --dry-run"
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "muse-guard",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-04",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "guard.example.com",
+      "custom_domain": true
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "AUDIT_DB",
+      "database_name": "ai-guard-logs",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "vars": {
+    "UPSTREAM_BASE_URL": "https://api.openai.com",
+    "ALLOWED_RELAY_IPS": "203.0.113.10",
+    "MODERATION_PROVIDER": "gemini_decisions",
+    "MODERATION_MODEL": "models/gemini-decision-1",
+    "MODERATION_FALLBACK_PROVIDER": "openai_compat",
+    "MODERATION_FALLBACK_MODEL": "gemini-3.5-flash-lite",
+    "OPENAI_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "FAIL_MODE": "open",
+    "BLOCK_THRESHOLD": "0.92",
+    "STRICT_MINOR_THRESHOLD": "0.50",
+    "COPYRIGHT_THRESHOLD": "0.98",
+    "MODERATION_TIMEOUT_MS": "8000",
+    "CHAT_MODERATION_TIMEOUT_MS": "1500",
+    "DOCUMENT_MODERATION_TIMEOUT_MS": "3500",
+    "IMAGE_FETCH_TIMEOUT_MS": "3500",
+    "CACHE_ALLOW_TTL_SEC": "1800",
+    "CACHE_BLOCK_TTL_SEC": "1800",
+    "OSS_THUMB_WIDTH": "512",
+    "CHAT_LOG_ALLOWED": "false",
+    "MEDIA_LOG_ALLOWED": "false",
+    "MAX_INSPECT_BYTES": "10485760",
+    "MAX_IMAGE_BYTES": "4194304",
+    "LOG_RETENTION_DAYS": "3",
+    "IMAGE_RETENTION_DAYS": "2",
+    "MAX_AUDIT_IMAGE_BYTES": "314572800",
+    "FEISHU_APP_ID": "",
+    "FEISHU_ALLOWED_UNION_ID": "",
+    "FEISHU_TENANT_KEY": "",
+    "FEISHU_ALERT_RECEIVE_ID": "",
+    "FEISHU_ALERT_RECEIVE_TYPE": "union_id",
+    "FEISHU_PANEL_ORIGIN": "https://guard.example.com"
+  }
+  // Secrets (NEVER commit here; set via `wrangler secret put` or `.dev.vars`):
+  // - GEMINI_API_KEY
+  // - OPENROUTER_API_KEY
+  // - OPENAI_API_KEY
+  // - GUARD_ADMIN_TOKEN
+  // - FEISHU_APP_SECRET
+  // - FEISHU_VERIFICATION_TOKEN
+  // - ALERT_WEBHOOK_URL (optional legacy generic webhook)
+}

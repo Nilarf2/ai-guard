@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+wrangler.local.jsonc
