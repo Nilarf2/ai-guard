@@ -1,17 +1,189 @@
 /**
- * Persistent Cloudflare D1 (with in-memory Node fallback) audit log store
- * and authenticated HTML viewer panel for Muse-Guard.
+ * Persistent Cloudflare D1 / Node SQLite (with bounded in-memory fallback) audit log store
+ * and authenticated HTML viewer panel for AI-Guard (`muse-guard`).
  */
 
 const MEMORY_LOG_CAP = 200;
 const MEMORY_IMAGE_CAP = 50;
 const MEMORY_IMAGE_MAX_B64_CHARS = 8 * 1024 * 1024;
+const MAX_MEMORY_SUPPRESSED = 5000;
 const IMAGE_CHUNK_CHARS = 350000;
 const DEFAULT_MAX_IMAGE_STORE_BYTES = 300 * 1024 * 1024;
 const DEFAULT_LOG_RETENTION_DAYS = 3;
 const DEFAULT_IMAGE_RETENTION_DAYS = 2;
+const MIN_ADMIN_SECRET_LEN = 16;
+
+const REJECTED_PLACEHOLDER_SECRET_RE =
+  /^(?:change[-_]?me(?:[-_a-z0-9]*)?|replace[-_]?me(?:[-_a-z0-9]*)?|your[-_a-z0-9]*(?:token|secret|key)|placeholder(?:[-_a-z0-9]*)?|example[-_a-z0-9]*|default[-_a-z0-9]*)$/i;
+
+export function isStrongAdminSecret(tok) {
+  const s = String(tok || "").trim();
+  if (s.length < MIN_ADMIN_SECRET_LEN) return false;
+  if (REJECTED_PLACEHOLDER_SECRET_RE.test(s)) return false;
+  if (new Set(s).size < 4) return false;
+  return true;
+}
+
+function parseStrictIpv4(str) {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(str)) return null;
+  const parts = str.split(".");
+  const nums = [];
+  for (const p of parts) {
+    if (p.length > 1 && p.startsWith("0")) return null;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+}
+
+/**
+ * Parse and canonicalize IPv4 or IPv6 (RFC-5952 lowercase compressed form; IPv4-mapped IPv6 normalized to IPv4).
+ * Returns "" on any invalid address.
+ */
+export function canonicalizeIp(rawIp) {
+  let s = String(rawIp || "").trim();
+  if (!s) return "";
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  const zoneIdx = s.indexOf("%");
+  if (zoneIdx !== -1) return "";
+  const v4Direct = parseStrictIpv4(s);
+  if (v4Direct) return v4Direct.join(".");
+  if (!s.includes(":")) return "";
+
+  const lower = s.toLowerCase();
+  const v4TailMatch = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(lower);
+  let work = lower;
+  if (v4TailMatch) {
+    const tailNums = parseStrictIpv4(v4TailMatch[2]);
+    if (!tailNums) return "";
+    const hi = ((tailNums[0] << 8) | tailNums[1]).toString(16);
+    const lo = ((tailNums[2] << 8) | tailNums[3]).toString(16);
+    work = `${v4TailMatch[1]}${hi}:${lo}`;
+  }
+
+  const dblParts = work.split("::");
+  if (dblParts.length > 2) return "";
+  const left = dblParts[0] ? dblParts[0].split(":") : [];
+  const right = dblParts.length === 2 && dblParts[1] ? dblParts[1].split(":") : [];
+  if (dblParts.length === 1 && left.length !== 8) return "";
+  if (dblParts.length === 2 && left.length + right.length >= 8) return "";
+  const validateGroup = (g) => /^[0-9a-f]{1,4}$/.test(g);
+  if (!left.every(validateGroup) || !right.every(validateGroup)) return "";
+
+  const zerosNeeded = dblParts.length === 2 ? 8 - left.length - right.length : 0;
+  const groups = [...left, ...Array(zerosNeeded).fill("0"), ...right].map((g) => parseInt(g, 16));
+  if (groups.length !== 8) return "";
+
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    return `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
+  }
+
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) {
+        curStart = i;
+        curLen = 1;
+      } else {
+        curLen += 1;
+      }
+      if (curLen > bestLen && curLen >= 2) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestStart === -1) {
+    return groups.map((n) => n.toString(16)).join(":");
+  }
+  const prefix = groups.slice(0, bestStart).map((n) => n.toString(16)).join(":");
+  const suffix = groups.slice(bestStart + bestLen).map((n) => n.toString(16)).join(":");
+  return `${prefix}::${suffix}`;
+}
 
 const SAFE_RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const BASE_SCHEMA_INIT_DBS = new WeakSet();
+const SWEEP_THROTTLE_DBS = new WeakMap();
+const SWEEP_INFLIGHT_DBS = new WeakMap();
+
+const BASE_AUDIT_SCHEMA_STMTS = [
+  `CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    path TEXT NOT NULL,
+    method TEXT NOT NULL,
+    model TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    category TEXT NOT NULL,
+    score REAL NOT NULL DEFAULT 0,
+    scores_json TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT '',
+    prompt_text TEXT NOT NULL DEFAULT '',
+    prompt_len INTEGER NOT NULL DEFAULT 0,
+    image_count INTEGER NOT NULL DEFAULT 0,
+    images_json TEXT NOT NULL DEFAULT '',
+    fields_json TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '',
+    token_hint TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    upstream_status INTEGER,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    error_msg TEXT NOT NULL DEFAULT ''
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs (ts DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_decision_ts ON audit_logs (decision, ts DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_logs_model_ts ON audit_logs (model, ts DESC)`,
+  `CREATE TABLE IF NOT EXISTS audit_images (
+    sha256 TEXT NOT NULL,
+    part INTEGER NOT NULL,
+    mime_type TEXT NOT NULL,
+    data_b64 TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (sha256, part)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_audit_images_created ON audit_images (created_at)`,
+  `CREATE TABLE IF NOT EXISTS suppressed_media (
+    sha256 TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS async_task_digests (
+    task_key TEXT PRIMARY KEY,
+    shas_json TEXT NOT NULL DEFAULT '[]',
+    prompt_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_async_task_digests_created ON async_task_digests (created_at)`,
+];
+
+export async function ensureBaseAuditSchema(env) {
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") return null;
+  if (BASE_SCHEMA_INIT_DBS.has(db)) return db;
+  try {
+    for (const sql of BASE_AUDIT_SCHEMA_STMTS) {
+      await db.prepare(sql).run();
+    }
+    BASE_SCHEMA_INIT_DBS.add(db);
+  } catch {
+    // Allow isolated unit-test mocks that only handle SELECT/INSERT on audit_logs
+  }
+  return db;
+}
 
 export function detectSafeRasterMime(bytes) {
   if (!bytes || bytes.byteLength < 12) return "";
@@ -40,7 +212,7 @@ function base64ToUint8(b64) {
   return out;
 }
 
-async function sha256Hex(text, hexChars = 8) {
+async function sha256Hex(text, hexChars = 12) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   const bytes = new Uint8Array(buf);
   let out = "";
@@ -50,50 +222,65 @@ async function sha256Hex(text, hexChars = 8) {
   return out.slice(0, hexChars);
 }
 
-/** Produce a non-reversible caller token hint (never stores raw API keys). */
+/** Produce a non-reversible 48-bit caller token correlation digest (never stores raw API key characters). */
 export async function maskTokenHint(headers) {
   const auth = headers.get("authorization") || "";
   const raw = auth.toLowerCase().startsWith("bearer ")
     ? auth.slice(7).trim()
     : String(headers.get("x-api-key") || "").trim();
   if (!raw) return "";
-  const hash = await sha256Hex(raw, 8).catch(() => "00000000");
-  if (raw.length >= 14) {
-    return `${raw.slice(0, 6)}...${raw.slice(-4)}#${hash.slice(0, 4)}`;
+  const hash = await sha256Hex(raw, 12).catch(() => "");
+  return hash ? `sha256:${hash}` : "";
+}
+
+const USER_ID_HEADERS = [
+  "x-guard-user",
+  "x-pixel-user",
+  "x-user-id",
+  "x-relay-user",
+  "x-forwarded-user",
+  "x-consumer-id",
+  "new-api-user",
+];
+
+export function extractAllRequestUserIds(headers) {
+  if (!headers || typeof headers.get !== "function") return [];
+  const out = [];
+  const seen = new Set();
+  for (const h of USER_ID_HEADERS) {
+    const raw = String(headers.get(h) || "").trim();
+    if (raw && !/^sk-/i.test(raw) && !canonicalizeIp(raw) && !raw.includes("@")) {
+      const clipped = raw.slice(0, 64);
+      const low = clipped.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        out.push(clipped);
+      }
+    }
   }
-  return `sha256:${hash}`;
+  return out;
 }
 
 export function extractRequestUserId(headers) {
-  if (!headers || typeof headers.get !== "function") return "";
-  for (const h of [
-    "x-guard-user",
-    "x-pixel-user",
-    "x-user-id",
-    "x-relay-user",
-    "x-forwarded-user",
-    "x-consumer-id",
-    "new-api-user",
-  ]) {
-    const raw = String(headers.get(h) || "").trim();
-    if (raw && !/^sk-/i.test(raw) && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(raw)) {
-      return raw.slice(0, 64);
-    }
-  }
-  return "";
+  const all = extractAllRequestUserIds(headers);
+  return all[0] || "";
 }
 
-export function extractClientIp(headers, env = {}) {
-  const realIp = String(headers.get("x-real-ip") || "").trim();
-  if (String(env?.TRUST_PROXY || "").toLowerCase() === "true" && realIp) {
-    return realIp.slice(0, 120);
+export function extractClientIp(headers, env = {}, adapterMeta = null) {
+  if (adapterMeta && typeof adapterMeta === "object") {
+    if (adapterMeta.runtime === "node") {
+      return canonicalizeIp(adapterMeta.authoritativeIp || "").slice(0, 80);
+    }
+    if (adapterMeta.runtime === "cf") {
+      if (!headers || typeof headers.get !== "function") return "";
+      return canonicalizeIp(headers.get("cf-connecting-ip") || "").slice(0, 80);
+    }
   }
-  const cfIp = String(headers.get("cf-connecting-ip") || "").trim();
-  const xff = String(headers.get("x-forwarded-for") || "").trim();
-  if (cfIp && xff && !xff.startsWith(cfIp)) {
-    return `${cfIp} (xff:${xff.split(",")[0].trim()})`.slice(0, 120);
+  if (!headers || typeof headers.get !== "function") return "";
+  if (String(env?.TRUST_PROXY || "").toLowerCase() === "true") {
+    return canonicalizeIp(String(headers.get("x-real-ip") || "").split(",")[0]).slice(0, 80);
   }
-  return (cfIp || xff.split(",")[0].trim() || realIp || "").slice(0, 120);
+  return canonicalizeIp(headers.get("cf-connecting-ip") || "").slice(0, 80);
 }
 
 export function resolveDecisionLabel(verdict) {
@@ -105,37 +292,467 @@ export function resolveDecisionLabel(verdict) {
   return verdict.allowed ? "allowed" : "blocked";
 }
 
-/**
- * Redact API keys, cloud credentials, private keys, JWTs, DB connection passwords,
- * and email addresses before persisting grey-zone/blocked audit logs.
- */
-export function redactSensitiveText(text) {
-  const src = String(text || "");
+const SUPPRESSED_RETENTION_MS = 30 * 86400_000;
+
+function redactSecretsCore(src) {
   if (!src) return "";
   return src
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]")
-    .replace(/\b(sk|rk|pk|nap)-[A-Za-z0-9_-]{16,}\b/g, "$1-[REDACTED]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_GITHUB_TOKEN]")
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, "[REDACTED_PRIVATE_KEY]")
+    .replace(/\bdata:[a-z0-9.+-]+\/[a-z0-9.+-]+(?:;[a-z0-9_.+-]+=[^;,]+)*;base64,[A-Za-z0-9+/=%_\s-]{16,}/gi, "data:[REDACTED_BASE64]")
+    .replace(/\b(sk|rk|pk|nap)-[A-Za-z0-9_-]{12,}\b/g, "$1-[REDACTED]")
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, "[REDACTED_GITHUB_TOKEN]")
     .replace(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, "$1[REDACTED]")
-    .replace(/\bAIza[0-9A-Za-z_-]{30,45}\b/g, "AIza[REDACTED]")
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g, "xox-[REDACTED]")
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "jwt.[REDACTED]")
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}/gi, "$1 [REDACTED]")
+    .replace(/\bAIza[0-9A-Za-z_-]{24,50}\b/g, "AIza[REDACTED]")
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g, "xox-[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "jwt.[REDACTED]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{10,}/gi, "$1 [REDACTED]")
     .replace(/\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp):\/\/[^:\s/@"']+:)[^@\s"']+(@)/gi, "$1[REDACTED]$2")
-    .replace(/\b([A-Za-z0-9_]*(?:API_KEY|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_TOKEN|AUTH_TOKEN)[A-Za-z0-9_]*\s*[:=]\s*["']?)[^\s"'\r\n,;]{8,}/gi, "$1[REDACTED]")
+    .replace(
+      /(["']\b(?:GUARD_ADMIN_TOKEN|FEISHU_[A-Z0-9_]{1,48}|RELAY_SHARED_SECRET|[A-Za-z0-9_]{0,48}(?:API_KEY|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_TOKEN|AUTH_TOKEN|VERIFICATION_TOKEN|ADMIN_TOKEN))[A-Za-z0-9_]{0,24}["']\s*:\s*["'])(?:\\.|[^"'\r\n]){4,512}(["'])/gi,
+      "$1[REDACTED]$2",
+    )
+    .replace(
+      /(\b(?:GUARD_ADMIN_TOKEN|FEISHU_[A-Z0-9_]{1,48}|RELAY_SHARED_SECRET|[A-Za-z0-9_]{0,48}(?:API_KEY|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_TOKEN|AUTH_TOKEN|VERIFICATION_TOKEN|ADMIN_TOKEN))[A-Za-z0-9_]{0,24}["']?\s*[:=]\s*["']?)[^\s"'\r\n,;}]{4,512}/gi,
+      "$1[REDACTED]",
+    )
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED_EMAIL]");
 }
 
 /**
- * Legal & compliance guard: detect minor/CSAM hits so raw image bytes and remote URLs
- * are NEVER stored in RAM caches, SQLite/D1 `audit_images`, or pushed to IM webhooks.
+ * Strip URL userinfo, fragments, and signed/credential query parameters from logged remote media URLs
+ * while preserving `origin + pathname` and strictly validated numeric/OSS resize directives.
+ * Unparsable URLs are replaced rather than echoed.
+ */
+export function sanitizeAuditUrl(rawUrl) {
+  const src = String(rawUrl || "").trim();
+  if (!src) return "";
+  try {
+    const parsed = new URL(src);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "[REDACTED_INVALID_URL]";
+    parsed.username = "";
+    parsed.password = "";
+    parsed.hash = "";
+    parsed.pathname = redactSecretsCore(parsed.pathname);
+    if (parsed.search) {
+      const kept = new URLSearchParams();
+      let redactedAny = false;
+      for (const [k, v] of parsed.searchParams.entries()) {
+        const kl = k.toLowerCase();
+        if (kl === "x-oss-process" && /^image\/(?:resize|format|quality)(?:,[a-z0-9_]{1,24})*$/i.test(v)) {
+          kept.append("x-oss-process", v);
+        } else if ((kl === "w" || kl === "h" || kl === "width" || kl === "height" || kl === "quality") && /^\d{1,5}$/.test(v)) {
+          kept.append(kl, v);
+        } else {
+          redactedAny = true;
+        }
+      }
+      if (redactedAny) kept.append("_redacted", "1");
+      const qs = kept.toString();
+      parsed.search = qs ? `?${qs}` : "";
+    }
+    return parsed.toString();
+  } catch {
+    return "[REDACTED_INVALID_URL]";
+  }
+}
+
+/**
+ * Redact API keys, cloud credentials, private keys, JWTs, DB connection passwords, inline base64 URIs,
+ * signed URLs, and email addresses BEFORE clipping or persisting grey-zone/blocked audit logs.
+ */
+export function redactSensitiveText(text) {
+  const raw = String(text || "");
+  if (!raw) return "";
+  const urlSanitized = raw.replace(/\bhttps?:\/\/[^\s"'<>()]+/gi, (m) => {
+    const trailingPunctMatch = /([.,;:!?]+)$/.exec(m);
+    const core = trailingPunctMatch ? m.slice(0, -trailingPunctMatch[1].length) : m;
+    const suffix = trailingPunctMatch ? trailingPunctMatch[1] : "";
+    if (core.includes("?") || core.includes("#") || core.includes("@")) {
+      return `${sanitizeAuditUrl(core) || "[REDACTED_INVALID_URL]"}${suffix}`;
+    }
+    return `${redactSecretsCore(core)}${suffix}`;
+  });
+  return redactSecretsCore(urlSanitized);
+}
+
+/**
+ * Legal & compliance guard: detect minor/CSAM hits AND safety hard-refusals (`provider_safety_block` /
+ * `upstream_safety_refusal`) where raw image bytes, URLs, and prompt/error echoes must NEVER be retained.
  */
 export function isMinorCsamVerdict(verdict, env = {}) {
   if (!verdict || typeof verdict !== "object") return false;
-  if (String(verdict.category || "").toLowerCase() === "minor_csam") return true;
+  const cat = String(verdict.category || "").toLowerCase();
+  if (
+    cat === "minor_csam" ||
+    cat === "provider_safety_block" ||
+    cat === "upstream_safety_refusal" ||
+    cat === "suppressed_policy_hash"
+  ) {
+    return true;
+  }
   const threshold = Number.isFinite(Number(env?.STRICT_MINOR_THRESHOLD)) ? Number(env.STRICT_MINOR_THRESHOLD) : 0.5;
   const minorScore = Number(verdict?.scores?.minor_csam || 0);
   return minorScore >= threshold;
+}
+
+export function isHardSuppressedAudit(verdict, decision = "", env = {}) {
+  const dec = String(decision || "").toLowerCase();
+  if (dec === "upstream_safety_refusal") return true;
+  if (verdict?.hardSuppress) return true;
+  return isMinorCsamVerdict(verdict, env);
+}
+
+export function resolveFixedSuppressedError(verdict, decision = "", env = {}) {
+  const dec = String(decision || "").toLowerCase();
+  const cat = String(verdict?.category || "").toLowerCase();
+  if (dec === "upstream_safety_refusal" || cat === "upstream_safety_refusal") {
+    return "upstream_provider_safety_refusal";
+  }
+  if (cat === "provider_safety_block") {
+    return "moderation_provider_safety_refusal";
+  }
+  if (cat === "suppressed_policy_hash") {
+    return "suppressed_policy_digest_block";
+  }
+  if (isMinorCsamVerdict(verdict, env)) {
+    return "strict_minor_policy_block";
+  }
+  return "policy_suppressed";
+}
+
+export function shouldSuppressAuditMedia(verdict, decision = "", env = {}) {
+  if (isHardSuppressedAudit(verdict, decision, env)) return true;
+  if (verdict?.suppressMedia) return true;
+  const hasMedia = Boolean(
+    verdict?.hasImages || Number(verdict?.imageCount || 0) > 0 || (Array.isArray(verdict?.previewImages) && verdict.previewImages.length > 0),
+  );
+  if (
+    hasMedia &&
+    (decision === "fail_open" ||
+      decision === "fail_closed" ||
+      String(verdict?.category || "").toLowerCase() === "moderation_error")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function setMemSuppressed(store, key, expMs = Date.now() + SUPPRESSED_RETENTION_MS) {
+  if (!store || !key) return;
+  if (store instanceof Map) {
+    store.delete(key);
+    store.set(key, expMs);
+    while (store.size > MAX_MEMORY_SUPPRESSED) {
+      store.delete(store.keys().next().value);
+    }
+  } else if (store instanceof Set) {
+    store.delete(key);
+    store.add(key);
+    while (store.size > MAX_MEMORY_SUPPRESSED) {
+      store.delete(store.values().next().value);
+    }
+  }
+}
+
+function hasMemSuppressed(store, key, nowMs = Date.now()) {
+  if (!store || !key) return false;
+  if (store instanceof Map) {
+    if (store.has(key)) {
+      const exp = store.get(key);
+      if (exp > nowMs) return true;
+      store.delete(key);
+    }
+    if (!key.startsWith("prompt:") && key.length === 64) {
+      const shortKey = key.slice(0, 12);
+      if (store.has(shortKey)) {
+        const exp = store.get(shortKey);
+        if (exp > nowMs) return true;
+        store.delete(shortKey);
+      }
+    }
+    if (!key.startsWith("prompt:") && key.length === 12) {
+      for (const [mk, exp] of store.entries()) {
+        if (!mk.startsWith("prompt:") && mk.startsWith(key)) {
+          if (exp > nowMs) return true;
+          store.delete(mk);
+        }
+      }
+    }
+    return false;
+  }
+  if (store instanceof Set) {
+    if (store.has(key)) return true;
+    if (!key.startsWith("prompt:") && key.length === 64 && store.has(key.slice(0, 12))) return true;
+    if (!key.startsWith("prompt:") && key.length === 12) {
+      for (const mk of store.values()) {
+        if (!mk.startsWith("prompt:") && mk.startsWith(key)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function findSuppressedMatches(env, suppressedStore, candidateKeys = []) {
+  const keys = Array.from(new Set((Array.isArray(candidateKeys) ? candidateKeys : []).map((k) => String(k || "").trim().toLowerCase()).filter(Boolean)));
+  if (keys.length === 0) return { matchedKeys: [], dbError: false };
+  const nowMs = Date.now();
+  const matched = new Set();
+  for (const k of keys) {
+    if (hasMemSuppressed(suppressedStore, k, nowMs)) matched.add(k);
+  }
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") {
+    return { matchedKeys: Array.from(matched), dbError: false };
+  }
+  const cutoffIso = new Date(nowMs - SUPPRESSED_RETENTION_MS).toISOString();
+  try {
+    await ensureBaseAuditSchema(env);
+    for (const k of keys) {
+      if (matched.has(k)) continue;
+      const legacyShort = !k.startsWith("prompt:") && k.length === 64 ? k.slice(0, 12) : "";
+      const isShortQuery = !k.startsWith("prompt:") && k.length === 12;
+      const hit = legacyShort
+        ? await db
+            .prepare("SELECT created_at FROM suppressed_media WHERE (sha256 = ? OR sha256 = ?) AND created_at >= ? LIMIT 1")
+            .bind(k, legacyShort, cutoffIso)
+            .first()
+        : isShortQuery
+          ? await db
+              .prepare("SELECT created_at FROM suppressed_media WHERE (sha256 = ? OR sha256 LIKE ?) AND created_at >= ? LIMIT 1")
+              .bind(k, `${k}%`, cutoffIso)
+              .first()
+          : await db
+              .prepare("SELECT created_at FROM suppressed_media WHERE sha256 = ? AND created_at >= ? LIMIT 1")
+              .bind(k, cutoffIso)
+              .first();
+      if (hit) {
+        const createdMs = hit.created_at ? Date.parse(String(hit.created_at)) : nowMs;
+        setMemSuppressed(suppressedStore, k, (Number.isFinite(createdMs) ? createdMs : nowMs) + SUPPRESSED_RETENTION_MS);
+        matched.add(k);
+      }
+    }
+    return { matchedKeys: Array.from(matched), dbError: false };
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("no such table")) return { matchedKeys: Array.from(matched), dbError: false };
+    return { matchedKeys: Array.from(matched), dbError: true };
+  }
+}
+
+export async function isMediaShaSuppressed(env, suppressedStore, sha256) {
+  const sha = String(sha256 || "").trim().toLowerCase();
+  if (!sha) return false;
+  const res = await findSuppressedMatches(env, suppressedStore, [sha]);
+  return res.dbError || res.matchedKeys.length > 0;
+}
+
+export async function suppressMediaHashes(
+  env,
+  memoryImages,
+  suppressedStore,
+  hashes = [],
+  reason = "policy_suppression",
+  { memoryLogs = null, memoryAllowlist = null, promptHashes = [], deleteTaskKey = "", taskMap = null } = {},
+) {
+  const cleanMediaHashes = Array.from(
+    new Set(
+      (Array.isArray(hashes) ? hashes : [])
+        .map((h) => String(h || "").trim().toLowerCase())
+        .filter((h) => /^[a-f0-9]{12,64}$/.test(h)),
+    ),
+  );
+  const cleanPromptRaw = Array.from(
+    new Set(
+      (Array.isArray(promptHashes) ? promptHashes : [])
+        .map((h) => String(h || "").trim().toLowerCase())
+        .filter((h) => /^[a-f0-9]{16,64}$/.test(h)),
+    ),
+  );
+  const cleanPromptKeys = cleanPromptRaw.map((h) => `prompt:${h}`);
+  const allKeys = [...cleanMediaHashes, ...cleanPromptKeys];
+  if (allKeys.length === 0) return true;
+
+  const expMs = Date.now() + SUPPRESSED_RETENTION_MS;
+  for (const key of allKeys) {
+    setMemSuppressed(suppressedStore, key, expMs);
+    if (memoryImages instanceof Map && !key.startsWith("prompt:")) {
+      memoryImages.delete(key);
+      if (key.length === 64) memoryImages.delete(key.slice(0, 12));
+    }
+  }
+  if (memoryAllowlist instanceof Map) {
+    for (const ph of cleanPromptRaw) memoryAllowlist.delete(ph);
+  }
+
+  if (Array.isArray(memoryLogs) && (cleanMediaHashes.length > 0 || cleanPromptRaw.length > 0)) {
+    const mediaSet = new Set(cleanMediaHashes);
+    for (const h of cleanMediaHashes) if (h.length === 64) mediaSet.add(h.slice(0, 12));
+    const promptSet = new Set(cleanPromptRaw);
+    for (const row of memoryLogs) {
+      if (!row) continue;
+      const imgs = parseJsonSafe(row.images_json, []);
+      const sc = parseJsonSafe(row.scores_json, null);
+      const rowPh = sc && typeof sc === "object" ? String(sc._prompt_hash || "").toLowerCase() : "";
+      const hitMedia = Array.isArray(imgs) && imgs.some((im) => im?.sha256 && mediaSet.has(String(im.sha256).toLowerCase()));
+      const hitPrompt = Boolean(rowPh && promptSet.has(rowPh));
+      if (hitMedia || hitPrompt) {
+        row.prompt_text = "";
+        row.error_msg = "policy_suppressed";
+        row.images_json = JSON.stringify(
+          Array.isArray(imgs)
+            ? imgs.map((im) => ({
+                source: String(im?.source || "").slice(0, 32),
+                mimeType: String(im?.mimeType || "").slice(0, 64),
+                bytes: Number(im?.bytes || 0),
+                ...(im?.sha256 ? { sha256: String(im.sha256).slice(0, 64) } : {}),
+                status: "purged_csam_policy",
+              }))
+            : [],
+        );
+      }
+    }
+  }
+
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") {
+    if (deleteTaskKey && taskMap instanceof Map) taskMap.delete(deleteTaskKey);
+    return true;
+  }
+  const nowIso = new Date().toISOString();
+  const safeReason = redactSensitiveText(reason).slice(0, 120);
+  await ensureBaseAuditSchema(env);
+  const stmts = [];
+  for (const key of allKeys) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO suppressed_media (sha256, reason, created_at) VALUES (?, ?, ?)
+           ON CONFLICT(sha256) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at`,
+        )
+        .bind(key, safeReason, nowIso),
+    );
+  }
+  for (const sha of cleanMediaHashes) {
+    const shortSha = sha.length === 64 ? sha.slice(0, 12) : sha;
+    stmts.push(db.prepare("DELETE FROM audit_images WHERE sha256 = ? OR sha256 = ?").bind(sha, shortSha));
+    for (const targetSha of sha.length === 64 ? [sha, shortSha] : [sha]) {
+      const pat = `%"sha256":"${targetSha.replace(/[\\%_]/g, "\\$&")}"%`;
+      stmts.push(
+        db
+          .prepare("UPDATE audit_logs SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]' WHERE images_json LIKE ? ESCAPE '\\'")
+          .bind(pat),
+      );
+    }
+  }
+  for (const ph of cleanPromptRaw) {
+    const phPat = `%"_prompt_hash":"${ph.replace(/[\\%_]/g, "\\$&")}"%`;
+    stmts.push(
+      db
+        .prepare("UPDATE audit_logs SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]' WHERE scores_json LIKE ? ESCAPE '\\'")
+        .bind(phPat),
+    );
+  }
+  if (deleteTaskKey) {
+    stmts.push(db.prepare("DELETE FROM async_task_digests WHERE task_key = ?").bind(deleteTaskKey));
+  }
+  const execBatch = async () => {
+    if (typeof db.batch === "function" && stmts.length > 1) {
+      await db.batch(stmts);
+    } else {
+      for (const s of stmts) await s.run();
+    }
+    for (const ph of cleanPromptRaw) {
+      await db.prepare("DELETE FROM prompt_allowlist WHERE prompt_hash = ?").bind(ph).run().catch(() => {});
+    }
+  };
+  try {
+    await execBatch();
+    if (deleteTaskKey && taskMap instanceof Map) taskMap.delete(deleteTaskKey);
+    return true;
+  } catch {
+    try {
+      await execBatch();
+      if (deleteTaskKey && taskMap instanceof Map) taskMap.delete(deleteTaskKey);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function saveAsyncTaskDigests(env, taskMap, taskKey, shas = [], promptHash = "") {
+  const key = String(taskKey || "").trim().slice(0, 220);
+  if (!key) return;
+  const cleanShas = Array.from(new Set((Array.isArray(shas) ? shas : []).map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)));
+  const cleanPh = String(promptHash || "").trim().toLowerCase();
+  if (cleanShas.length === 0 && !cleanPh) return;
+  const nowMs = Date.now();
+  if (taskMap instanceof Map) {
+    taskMap.delete(key);
+    taskMap.set(key, { shas: cleanShas, promptHash: cleanPh, ts: nowMs });
+    while (taskMap.size > 1000) {
+      taskMap.delete(taskMap.keys().next().value);
+    }
+  }
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") return true;
+  try {
+    await ensureBaseAuditSchema(env);
+    await db
+      .prepare(
+        `INSERT INTO async_task_digests (task_key, shas_json, prompt_hash, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(task_key) DO UPDATE SET shas_json = excluded.shas_json, prompt_hash = excluded.prompt_hash, created_at = excluded.created_at`,
+      )
+      .bind(key, JSON.stringify(cleanShas), cleanPh, new Date(nowMs).toISOString())
+      .run();
+    return true;
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("no such table")) return true;
+    return false;
+  }
+}
+
+export async function getAsyncTaskDigests(env, taskMap, taskKey) {
+  const key = String(taskKey || "").trim().slice(0, 220);
+  if (!key) return null;
+  const imgRetentionDays = resolveRetentionDays(env?.IMAGE_RETENTION_DAYS, DEFAULT_IMAGE_RETENTION_DAYS);
+  const cutoffMs = Date.now() - imgRetentionDays * 86400_000;
+  if (taskMap instanceof Map && taskMap.has(key)) {
+    const hit = taskMap.get(key);
+    if (hit && (!hit.ts || hit.ts >= cutoffMs)) return hit;
+    taskMap.delete(key);
+  }
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") return null;
+  try {
+    await ensureBaseAuditSchema(env);
+    const cutoffIso = new Date(cutoffMs).toISOString();
+    const row = await db
+      .prepare("SELECT shas_json, prompt_hash FROM async_task_digests WHERE task_key = ? AND created_at >= ? LIMIT 1")
+      .bind(key, cutoffIso)
+      .first();
+    if (!row) return null;
+    return {
+      shas: parseJsonSafe(row.shas_json, []),
+      promptHash: String(row.prompt_hash || ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteAsyncTaskDigests(env, taskMap, taskKey) {
+  const key = String(taskKey || "").trim().slice(0, 220);
+  if (!key) return;
+  if (taskMap instanceof Map) taskMap.delete(key);
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") return;
+  try {
+    await db.prepare("DELETE FROM async_task_digests WHERE task_key = ?").bind(key).run();
+  } catch {
+    // Ignore on partial unit-test mock DBs
+  }
 }
 
 export function buildAuditRecord({
@@ -162,56 +779,92 @@ export function buildAuditRecord({
   errorMsg = "",
   scrubContent = false,
   purgeCsamMedia = false,
+  env = {},
 }) {
   const fullPrompt = String(promptText || "");
-  const cleanScores = scores && typeof scores === "object" ? { ...scores } : null;
-  const cleanUid = String(userId || "").trim().slice(0, 64);
+  const hardSuppress =
+    scrubContent ||
+    isHardSuppressedAudit({ category, scores }, decision, env);
+  const cleanScores = scrubContent ? null : scores && typeof scores === "object" ? { ...scores } : null;
+  const cleanUid = scrubContent ? "" : redactSensitiveText(String(userId || "").trim()).slice(0, 64);
+  const cleanHash = /^[a-f0-9]{16,64}$/i.test(String(promptHash || "").trim()) && !scrubContent ? String(promptHash).trim().toLowerCase() : "";
   const storedScores =
-    promptHash || cleanUid
+    cleanHash || cleanUid
       ? {
           ...(cleanScores || {}),
-          ...(promptHash ? { _prompt_hash: String(promptHash).slice(0, 80) } : {}),
+          ...(cleanHash ? { _prompt_hash: cleanHash } : {}),
           ...(cleanUid ? { _user_id: cleanUid } : {}),
         }
       : cleanScores;
-  const safePromptText = scrubContent ? "" : redactSensitiveText(fullPrompt.slice(0, 4000)).slice(0, 4000);
+  const safePromptText = hardSuppress ? "" : redactSensitiveText(fullPrompt).slice(0, 4000);
   const safeImageMeta = scrubContent
     ? []
-    : (Array.isArray(imageMeta) ? imageMeta : []).map((m) => {
-        if (!m || typeof m !== "object") return m;
-        if (purgeCsamMedia) {
+    : (Array.isArray(imageMeta) ? imageMeta : []).slice(0, 8).map((m) => {
+        if (!m || typeof m !== "object") return null;
+        const baseSha = /^[a-f0-9]{12,64}$/i.test(String(m.sha256 || "")) ? String(m.sha256).toLowerCase() : "";
+        if (purgeCsamMedia || hardSuppress) {
           return {
-            field: m.field || "",
-            source: m.source || "",
-            mimeType: m.mimeType || "",
-            bytes: m.bytes || 0,
-            sha256: m.sha256 || "",
+            source: String(m.source || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32),
+            mimeType: String(m.mimeType || "").replace(/[^a-zA-Z0-9.+/-]/g, "").slice(0, 64),
+            bytes: Math.max(0, Number(m.bytes || 0) || 0),
+            ...(baseSha ? { sha256: baseSha } : {}),
             status: "purged_csam_policy",
           };
         }
-        return m;
-      });
+        const outMeta = {
+          source: String(m.source || "").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32),
+          status: String(m.status || "ok").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40),
+        };
+        if (m.field) outMeta.field = redactSensitiveText(String(m.field)).slice(0, 64);
+        if (m.filename) outMeta.filename = redactSensitiveText(String(m.filename)).slice(0, 120);
+        if (m.mimeType) outMeta.mimeType = String(m.mimeType).replace(/[^a-zA-Z0-9.+/-]/g, "").slice(0, 64);
+        if (m.bytes != null && Number.isFinite(Number(m.bytes))) outMeta.bytes = Math.max(0, Number(m.bytes));
+        if (baseSha) outMeta.sha256 = baseSha;
+        if (m.url && outMeta.status === "ok") {
+          const cleanUrl = sanitizeAuditUrl(m.url);
+          if (cleanUrl && cleanUrl !== "[REDACTED_INVALID_URL]") outMeta.url = cleanUrl;
+        }
+        return outMeta;
+      }).filter(Boolean);
+  const safeFields = scrubContent
+    ? []
+    : (Array.isArray(fields) ? fields : [])
+        .filter((f) =>
+          hardSuppress
+            ? /^(?:policy|uid|task|ban|risk_watch):[a-zA-Z0-9_.:#()-]{1,80}$/.test(String(f || ""))
+            : Boolean(f),
+        )
+        .slice(0, 24)
+        .map((f) => redactSensitiveText(String(f || "")).slice(0, 120));
+  const safeErrorMsg = scrubContent
+    ? ""
+    : hardSuppress
+      ? resolveFixedSuppressedError({ category, scores }, decision, env)
+      : redactSensitiveText(String(errorMsg || "")).slice(0, 500);
+  const safeCategory = redactSensitiveText(String(category || ""))
+    .replace(/[^a-zA-Z0-9_.:-]/g, "_")
+    .slice(0, 64);
   return {
     ts,
-    path: String(path || "").slice(0, 160),
+    path: redactSensitiveText(String(path || "")).slice(0, 160),
     method: String(method || "POST").slice(0, 16),
-    model: String(model || "").slice(0, 120),
+    model: redactSensitiveText(String(model || "")).slice(0, 120),
     decision: String(decision || "unknown").slice(0, 32),
-    category: String(category || "").slice(0, 64),
+    category: safeCategory,
     score: Number.isFinite(Number(score)) ? Number(Number(score).toFixed(3)) : 0,
     scores_json: storedScores ? JSON.stringify(storedScores).slice(0, 1000) : "",
-    provider: String(provider || "").slice(0, 64),
+    provider: redactSensitiveText(String(provider || "")).slice(0, 64),
     prompt_text: safePromptText,
     prompt_len: fullPrompt.length,
     image_count: Number(imageCount || 0),
-    images_json: JSON.stringify(safeImageMeta).slice(0, 4000),
-    fields_json: JSON.stringify(Array.isArray(fields) ? fields : []).slice(0, 1000),
-    client_ip: String(clientIp || "").slice(0, 120),
-    token_hint: String(tokenHint || "").slice(0, 64),
-    user_agent: String(userAgent || "").slice(0, 160),
+    images_json: JSON.stringify(safeImageMeta),
+    fields_json: JSON.stringify(safeFields),
+    client_ip: scrubContent ? "" : redactSensitiveText(String(clientIp || "")).slice(0, 80),
+    token_hint: scrubContent ? "" : String(tokenHint || "").slice(0, 64),
+    user_agent: scrubContent ? "" : redactSensitiveText(String(userAgent || "")).slice(0, 160),
     upstream_status: upstreamStatus == null ? null : Number(upstreamStatus),
     latency_ms: Math.max(0, Math.round(Number(latencyMs || 0))),
-    error_msg: redactSensitiveText(String(errorMsg || "").slice(0, 500)).slice(0, 500),
+    error_msg: safeErrorMsg,
   };
 }
 
@@ -224,10 +877,27 @@ function parseJsonSafe(raw, fallback) {
   }
 }
 
-/** Extract a Pixel user label (e.g. `u24287`) from a Pixel OSS image URL (`media/<uid>/...`). */
-export function extractPixelUserFromUrl(rawUrl) {
+function getAllowedMediaUserHosts(env = {}) {
+  const raw = String(env?.MEDIA_USER_HOSTS || "").trim();
+  if (!raw) return null;
+  const set = new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  return set.size > 0 ? set : null;
+}
+
+/**
+ * Extract an end-user label (`u<digits>`) from an object-storage URL (`media/<uid>/...`)
+ * ONLY when the URL hostname is in the operator's exact `MEDIA_USER_HOSTS` allowlist.
+ */
+export function extractPixelUserFromUrl(rawUrl, env = {}) {
   const src = String(rawUrl || "").trim();
   if (!src) return "";
+  const allowedHosts = getAllowedMediaUserHosts(env);
+  if (!allowedHosts) return "";
   let parsed;
   try {
     parsed = new URL(src);
@@ -236,34 +906,29 @@ export function extractPixelUserFromUrl(rawUrl) {
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
   const host = parsed.hostname.toLowerCase();
-  const isPixelHost =
-    host === "newpixelapi.oss-cn-beijing.aliyuncs.com" ||
-    host.includes("newpixel") ||
-    host.includes("pixel") ||
-    host.endsWith(".aliyuncs.com");
-  if (!isPixelHost) return "";
-  let path = parsed.pathname || "";
+  if (!allowedHosts.has(host)) return "";
+  let p = parsed.pathname || "";
   for (let i = 0; i < 2; i += 1) {
     try {
-      const dec = decodeURIComponent(path);
-      if (dec === path) break;
-      path = dec;
+      const dec = decodeURIComponent(p);
+      if (dec === p) break;
+      p = dec;
     } catch {
-      path = path.replace(/%2f/gi, "/");
+      p = p.replace(/%2f/gi, "/");
       break;
     }
   }
-  const m = /(?:^|\/)media\/(\d{1,12})\/[^/?#]+/i.exec(path);
+  const m = /(?:^|\/)media\/(\d{1,12})\/[^/?#]+/i.exec(p);
   return m ? `u${m[1]}` : "";
 }
 
-/** Collect deduplicated Pixel user labels inferred from logged image metadata entries. */
-export function extractPixelUsers(images) {
+/** Collect deduplicated end-user labels inferred from logged image metadata entries. */
+export function extractPixelUsers(images, env = {}) {
   if (!Array.isArray(images) || images.length === 0) return [];
   const out = [];
   const seen = new Set();
   for (const im of images) {
-    const u = extractPixelUserFromUrl(im?.url);
+    const u = extractPixelUserFromUrl(im?.url, env);
     if (u && !seen.has(u)) {
       seen.add(u);
       out.push(u);
@@ -272,13 +937,13 @@ export function extractPixelUsers(images) {
   return out;
 }
 
-function normalizeRow(row) {
+function normalizeRow(row, env = {}) {
   const images = parseJsonSafe(row.images_json, []);
-  const pixelUsers = extractPixelUsers(images);
+  const pixelUsers = extractPixelUsers(images, env);
   const fields = parseJsonSafe(row.fields_json, []);
   const taskField = Array.isArray(fields) ? fields.find((f) => typeof f === "string" && f.startsWith("task:")) : "";
   const pathTaskMatch = /^\/v1\/(?:videos|video\/generations)\/([^/?#]+)/i.exec(String(row.path || ""));
-  const taskId = taskField ? taskField.slice(5) : (pathTaskMatch ? pathTaskMatch[1] : "");
+  const taskId = taskField ? taskField.slice(5) : pathTaskMatch ? pathTaskMatch[1] : "";
   const rawScores = parseJsonSafe(row.scores_json, null);
   let promptHash = "";
   let userId = "";
@@ -325,34 +990,214 @@ function normalizeRow(row) {
   };
 }
 
-/** Write an audit entry into local isolate memory buffer and optionally D1 (when bound). */
+function resolveRetentionDays(rawVal, defaultDays) {
+  const n = Number(rawVal);
+  return Number.isFinite(n) && n > 0 ? Math.min(3650, n) : defaultDays;
+}
+
+/**
+ * Deterministic retention sweep for both scheduled background tasks (Node timer / CF Cron)
+ * and throttled write-time maintenance. Physically deletes expired rows across DB and RAM stores.
+ */
+export async function purgeExpiredAuditData(env = {}, memoryLogs = null, memoryImages = null, runtimeState = null, stats = null) {
+  const nowMs = Date.now();
+  const retentionDays = resolveRetentionDays(env?.LOG_RETENTION_DAYS, DEFAULT_LOG_RETENTION_DAYS);
+  const imgRetentionDays = resolveRetentionDays(env?.IMAGE_RETENTION_DAYS, DEFAULT_IMAGE_RETENTION_DAYS);
+  const cutoffIso = new Date(nowMs - retentionDays * 86400_000).toISOString();
+  const imgCutoffMs = nowMs - imgRetentionDays * 86400_000;
+  const imgCutoffIso = new Date(imgCutoffMs).toISOString();
+  const nowIso = new Date(nowMs).toISOString();
+  const eventCutoffIso = new Date(nowMs - 7 * 86400_000).toISOString();
+  const suppressCutoffIso = new Date(nowMs - 30 * 86400_000).toISOString();
+
+  if (Array.isArray(memoryLogs) && memoryLogs.length > 0) {
+    for (let i = memoryLogs.length - 1; i >= 0; i--) {
+      if (String(memoryLogs[i]?.ts || "") < cutoffIso) {
+        memoryLogs.splice(i, 1);
+      }
+    }
+  }
+  if (memoryImages instanceof Map && memoryImages.size > 0) {
+    for (const [sha, entry] of memoryImages.entries()) {
+      if (entry?.createdAt && entry.createdAt < imgCutoffMs) {
+        memoryImages.delete(sha);
+      }
+    }
+  }
+  if (runtimeState && typeof runtimeState === "object") {
+    if (runtimeState.riskWatch instanceof Map) {
+      for (const [k, entry] of runtimeState.riskWatch.entries()) {
+        if (!entry || entry.exp <= nowMs || entry.followupsUsed >= entry.maxFollowups) {
+          runtimeState.riskWatch.delete(k);
+        }
+      }
+    }
+    if (runtimeState.memoryAllowlist instanceof Map) {
+      for (const [k, entry] of runtimeState.memoryAllowlist.entries()) {
+        if (!entry || String(entry.expires_at || "") <= nowIso) {
+          runtimeState.memoryAllowlist.delete(k);
+        }
+      }
+    }
+    if (runtimeState.memoryBans instanceof Map) {
+      for (const [k, entry] of runtimeState.memoryBans.entries()) {
+        if (!entry || String(entry.expires_at || "") <= nowIso) {
+          runtimeState.memoryBans.delete(k);
+        }
+      }
+    }
+    if (runtimeState.suppressedMedia instanceof Map) {
+      for (const [k, exp] of runtimeState.suppressedMedia.entries()) {
+        if (!exp || exp <= nowMs) runtimeState.suppressedMedia.delete(k);
+      }
+    }
+    if (runtimeState.taskMediaMap instanceof Map) {
+      for (const [k, entry] of runtimeState.taskMediaMap.entries()) {
+        if (!entry || (entry.ts && entry.ts < imgCutoffMs)) runtimeState.taskMediaMap.delete(k);
+      }
+    }
+    if (runtimeState.seenFailedAlerts instanceof Set && runtimeState.seenFailedAlerts.size > 0) {
+      runtimeState.seenFailedAlerts.clear();
+    }
+  }
+  if (stats && Array.isArray(stats.recentBlocked)) {
+    stats.recentBlocked = stats.recentBlocked.filter((b) => String(b?.ts || "") >= cutoffIso);
+  }
+
+  const db = env?.AUDIT_DB;
+  if (!db || typeof db.prepare !== "function") {
+    if (runtimeState) {
+      runtimeState.lastSweepAt = nowIso;
+      runtimeState.lastSweepOk = true;
+    }
+    return { purged: true, dbBound: false, cutoffIso, imgCutoffIso };
+  }
+
+  const existingSweep = SWEEP_INFLIGHT_DBS.get(db);
+  if (existingSweep) return existingSweep;
+
+  const runPromise = (async () => {
+    try {
+      await ensureBaseAuditSchema(env);
+      await db.prepare("DELETE FROM audit_logs WHERE ts < ?").bind(cutoffIso).run();
+      await db.prepare("DELETE FROM audit_images WHERE created_at < ?").bind(imgCutoffIso).run();
+      const auxErrors = [];
+      const runAux = async (sql, param) => {
+        try {
+          await db.prepare(sql).bind(param).run();
+        } catch (e) {
+          const m = String(e?.message || e).toLowerCase();
+          if (!m.includes("no such table")) auxErrors.push(m.slice(0, 80));
+        }
+      };
+      await Promise.all([
+        runAux("DELETE FROM prompt_allowlist WHERE expires_at <= ?", nowIso),
+        runAux("DELETE FROM blocked_entities WHERE expires_at <= ?", nowIso),
+        runAux("DELETE FROM feishu_events WHERE created_at < ?", eventCutoffIso),
+        runAux("DELETE FROM suppressed_media WHERE created_at < ?", suppressCutoffIso),
+        runAux("DELETE FROM async_task_digests WHERE created_at < ?", imgCutoffIso),
+      ]);
+      if (typeof db.maintenance === "function") {
+        await db.maintenance();
+      }
+      const allOk = auxErrors.length === 0;
+      if (runtimeState) {
+        runtimeState.lastSweepAt = nowIso;
+        runtimeState.lastSweepOk = allOk;
+      }
+      return { purged: allOk, dbBound: true, cutoffIso, imgCutoffIso, ...(auxErrors.length ? { auxErrors } : {}) };
+    } catch (err) {
+      if (runtimeState) {
+        runtimeState.lastSweepAt = nowIso;
+        runtimeState.lastSweepOk = false;
+      }
+      return { purged: false, dbBound: true, error: redactSensitiveText(String(err?.message || err)).slice(0, 160) };
+    } finally {
+      SWEEP_INFLIGHT_DBS.delete(db);
+    }
+  })();
+
+  SWEEP_INFLIGHT_DBS.set(db, runPromise);
+  return runPromise;
+}
+
+/** Write an audit entry into local isolate memory buffer and optionally D1/SQLite (when bound). */
 export async function writeAuditLog(env, memoryLogs, record, options = {}) {
-  if (Array.isArray(memoryLogs)) {
+  const dedupPoll = Boolean(options?.dedupByPath);
+  const isDedupDecision = record.decision === "upstream_failed" || record.decision === "upstream_safety_refusal";
+  const suppressedStore = options?.runtimeState?.suppressedMedia || null;
+  let workingRecord = record;
+  const tombstoneCheckKeys = [];
+  const parsedImgsForCheck = parseJsonSafe(workingRecord.images_json, []);
+  const hasUnscrubbedImages =
+    Array.isArray(parsedImgsForCheck) &&
+    parsedImgsForCheck.some((im) => im && (im.url || im.status !== "purged_csam_policy"));
+  const hasUnscrubbedContent = Boolean(workingRecord.prompt_text) || hasUnscrubbedImages;
+  if (hasUnscrubbedContent) {
+    const sc = parseJsonSafe(workingRecord.scores_json, null);
+    if (sc?._prompt_hash) tombstoneCheckKeys.push(`prompt:${String(sc._prompt_hash).toLowerCase()}`);
+    if (Array.isArray(parsedImgsForCheck)) {
+      for (const im of parsedImgsForCheck) {
+        if (im?.sha256) {
+          const s = String(im.sha256).toLowerCase();
+          tombstoneCheckKeys.push(s);
+          if (s.length === 64) tombstoneCheckKeys.push(s.slice(0, 12));
+        }
+      }
+    }
+    if (tombstoneCheckKeys.length > 0) {
+      const supCheck = await findSuppressedMatches(env, suppressedStore, tombstoneCheckKeys);
+      if (supCheck.matchedKeys.length > 0) {
+        workingRecord = {
+          ...workingRecord,
+          prompt_text: "",
+          error_msg: "policy_suppressed",
+          images_json: JSON.stringify(
+            Array.isArray(parsedImgsForCheck)
+              ? parsedImgsForCheck.map((im) => ({
+                  source: String(im?.source || "").slice(0, 32),
+                  mimeType: String(im?.mimeType || "").slice(0, 64),
+                  bytes: Number(im?.bytes || 0),
+                  ...(im?.sha256 ? { sha256: String(im.sha256).slice(0, 64) } : {}),
+                  status: "purged_csam_policy",
+                }))
+              : [],
+          ),
+        };
+      }
+    }
+  }
+  const db = env?.AUDIT_DB;
+  const hasDb = Boolean(db && typeof db.prepare === "function");
+  if (Array.isArray(memoryLogs) && (!hasDb || options?.skipD1)) {
     if (
-      record.decision === "upstream_failed" &&
-      memoryLogs.some((r) => r.decision === "upstream_failed" && r.path === record.path && r.error_msg === record.error_msg)
+      dedupPoll &&
+      isDedupDecision &&
+      memoryLogs.some(
+        (r) => r.decision === workingRecord.decision && r.path === workingRecord.path && r.error_msg === workingRecord.error_msg,
+      )
     ) {
       return;
     }
     memoryLogs._seq = (memoryLogs._seq || 0) + 1;
-    memoryLogs.unshift({ id: memoryLogs._seq, ...record });
+    memoryLogs.unshift({ id: memoryLogs._seq, ...workingRecord });
     if (memoryLogs.length > MEMORY_LOG_CAP) memoryLogs.length = MEMORY_LOG_CAP;
   }
 
   if (options?.skipD1) return;
 
-  const db = env?.AUDIT_DB;
-  if (!db || typeof db.prepare !== "function") return;
+  if (!hasDb) return;
 
   try {
-    if (record.decision === "upstream_failed" && record.path) {
+    await ensureBaseAuditSchema(env);
+    if (dedupPoll && isDedupDecision && workingRecord.path) {
       const dup = await db
-        .prepare("SELECT 1 AS ok FROM audit_logs WHERE path = ? AND decision = 'upstream_failed' AND error_msg = ? LIMIT 1")
-        .bind(record.path, record.error_msg)
+        .prepare("SELECT 1 AS ok FROM audit_logs WHERE path = ? AND decision = ? AND error_msg = ? LIMIT 1")
+        .bind(workingRecord.path, workingRecord.decision, workingRecord.error_msg)
         .first();
       if (dup) return;
     }
-    await db
+    const insertStmt = db
       .prepare(
         `INSERT INTO audit_logs (
           ts, path, method, model, decision, category, score, scores_json,
@@ -361,50 +1206,61 @@ export async function writeAuditLog(env, memoryLogs, record, options = {}) {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
-        record.ts,
-        record.path,
-        record.method,
-        record.model,
-        record.decision,
-        record.category,
-        record.score,
-        record.scores_json,
-        record.provider,
-        record.prompt_text,
-        record.prompt_len,
-        record.image_count,
-        record.images_json,
-        record.fields_json,
-        record.client_ip,
-        record.token_hint,
-        record.user_agent,
-        record.upstream_status,
-        record.latency_ms,
-        record.error_msg,
-      )
-      .run();
-
-    const retentionDays = Math.max(1, Number(env?.LOG_RETENTION_DAYS || DEFAULT_LOG_RETENTION_DAYS));
-    const imgRetentionDays = Math.max(1, Number(env?.IMAGE_RETENTION_DAYS || DEFAULT_IMAGE_RETENTION_DAYS));
-    if (Math.random() < 0.05) {
-      const cutoff = new Date(Date.now() - retentionDays * 86400_000).toISOString();
-      const imgCutoff = new Date(Date.now() - imgRetentionDays * 86400_000).toISOString();
-      await Promise.all([
-        db.prepare("DELETE FROM audit_logs WHERE ts < ?").bind(cutoff).run(),
-        db.prepare("DELETE FROM audit_images WHERE created_at < ?").bind(imgCutoff).run(),
-      ]);
+        workingRecord.ts,
+        workingRecord.path,
+        workingRecord.method,
+        workingRecord.model,
+        workingRecord.decision,
+        workingRecord.category,
+        workingRecord.score,
+        workingRecord.scores_json,
+        workingRecord.provider,
+        workingRecord.prompt_text,
+        workingRecord.prompt_len,
+        workingRecord.image_count,
+        workingRecord.images_json,
+        workingRecord.fields_json,
+        workingRecord.client_ip,
+        workingRecord.token_hint,
+        workingRecord.user_agent,
+        workingRecord.upstream_status,
+        workingRecord.latency_ms,
+        workingRecord.error_msg,
+      );
+    const uniqueTombstoneKeys = Array.from(new Set(tombstoneCheckKeys)).slice(0, 16);
+    const stillUnscrubbed = Boolean(workingRecord.prompt_text) || hasUnscrubbedImages;
+    if (uniqueTombstoneKeys.length > 0 && stillUnscrubbed && typeof db.batch === "function") {
+      const placeholders = uniqueTombstoneKeys.map(() => "?").join(", ");
+      const supCutoffIso = new Date(Date.now() - SUPPRESSED_RETENTION_MS).toISOString();
+      const guardStmt = db
+        .prepare(
+          `UPDATE audit_logs
+           SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]'
+           WHERE id = last_insert_rowid()
+             AND EXISTS (SELECT 1 FROM suppressed_media WHERE sha256 IN (${placeholders}) AND created_at >= ?)`,
+        )
+        .bind(...uniqueTombstoneKeys, supCutoffIso);
+      await db.batch([insertStmt, guardStmt]);
+    } else {
+      await insertStmt.run();
     }
-  } catch (err) {
-    console.error("muse_audit_d1_write_error", String(err?.message || err));
+
+    const nowMs = Date.now();
+    const lastSweep = SWEEP_THROTTLE_DBS.get(db) || 0;
+    if (nowMs - lastSweep >= 600_000) {
+      SWEEP_THROTTLE_DBS.set(db, nowMs);
+      await purgeExpiredAuditData(env, memoryLogs, null, options?.runtimeState || null, options?.stats || null);
+    }
+  } catch {
+    console.error("muse_audit_db_write_error");
   }
 }
 
 /**
  * Persist deduplicated uploaded preview images (multipart / base64 / data_uri)
- * into D1 chunks, skipping remote URL images since browsers load them via URL.
- * Enforces both rolling age retention and a total base64 storage budget.
+ * into D1/SQLite chunks, skipping remote URL images and permanently suppressed hashes.
  */
-export async function writeAuditImages(env, memoryImages, previewImages) {
+export async function writeAuditImages(env, memoryImages, previewImages, suppressedSet = null) {
   if (!Array.isArray(previewImages) || previewImages.length === 0) return;
 
   const unique = [];
@@ -412,9 +1268,12 @@ export async function writeAuditImages(env, memoryImages, previewImages) {
   for (const img of previewImages) {
     if (img?.source === "url") continue;
     const sha = String(img?.sha256 || "").trim().toLowerCase();
+    const fullSha = String(img?.fullSha256 || "").trim().toLowerCase();
     const data = String(img?.data || "").trim();
     const declaredMime = String(img?.mimeType || "image/png").trim().toLowerCase();
     if (!sha || !data || seen.has(sha)) continue;
+    if (await isMediaShaSuppressed(env, suppressedSet, sha)) continue;
+    if (fullSha && (await isMediaShaSuppressed(env, suppressedSet, fullSha))) continue;
     let safeMime = "application/octet-stream";
     try {
       const head = base64ToUint8(data.slice(0, 32));
@@ -422,26 +1281,23 @@ export async function writeAuditImages(env, memoryImages, previewImages) {
       if (sniffed && SAFE_RASTER_MIMES.has(sniffed)) {
         safeMime = sniffed;
       } else if (SAFE_RASTER_MIMES.has(declaredMime) && !declaredMime.includes("svg")) {
-        // Fallback only if tiny synthetic test fixtures (<12 bytes) declared a safe raster MIME
         safeMime = head.byteLength < 12 ? declaredMime : "application/octet-stream";
       }
     } catch {
       safeMime = "application/octet-stream";
     }
     seen.add(sha);
-    unique.push({ sha, data, mimeType: safeMime });
+    unique.push({ sha, fullSha, data, mimeType: safeMime });
   }
   if (!unique.length) return;
 
   const db = env?.AUDIT_DB;
   const hasD1 = Boolean(db && typeof db.prepare === "function");
 
-  if (memoryImages instanceof Map) {
+  if (!hasD1 && memoryImages instanceof Map) {
     for (const img of unique) {
-      // Skip caching multi-MB raw base64 in isolate RAM when D1 is bound
-      if (hasD1 && img.data.length > 2 * 1024 * 1024) continue;
       if (!memoryImages.has(img.sha)) {
-        memoryImages.set(img.sha, { mimeType: img.mimeType, data: img.data });
+        memoryImages.set(img.sha, { mimeType: img.mimeType, data: img.data, createdAt: Date.now() });
         let totalChars = 0;
         for (const v of memoryImages.values()) totalChars += String(v?.data || "").length;
         while (memoryImages.size > MEMORY_IMAGE_CAP || (totalChars > MEMORY_IMAGE_MAX_B64_CHARS && memoryImages.size > 1)) {
@@ -456,20 +1312,28 @@ export async function writeAuditImages(env, memoryImages, previewImages) {
 
   if (!hasD1) return;
 
+  await ensureBaseAuditSchema(env);
   const nowIso = new Date().toISOString();
   for (const img of unique) {
     try {
+      if (await isMediaShaSuppressed(env, suppressedSet, img.sha)) continue;
       const exists = await db.prepare("SELECT 1 AS ok FROM audit_images WHERE sha256 = ? LIMIT 1").bind(img.sha).first();
       if (exists) continue;
 
+      const shortSha = img.sha.length === 64 ? img.sha.slice(0, 12) : img.sha;
+      const supCutoffIso = new Date(Date.now() - SUPPRESSED_RETENTION_MS).toISOString();
       const stmts = [];
       let part = 0;
       for (let off = 0; off < img.data.length; off += IMAGE_CHUNK_CHARS) {
         const chunk = img.data.slice(off, off + IMAGE_CHUNK_CHARS);
         stmts.push(
           db
-            .prepare("INSERT OR IGNORE INTO audit_images (sha256, part, mime_type, data_b64, created_at) VALUES (?, ?, ?, ?, ?)")
-            .bind(img.sha, part, img.mimeType, chunk, nowIso),
+            .prepare(
+              `INSERT OR IGNORE INTO audit_images (sha256, part, mime_type, data_b64, created_at)
+               SELECT ?, ?, ?, ?, ?
+               WHERE NOT EXISTS (SELECT 1 FROM suppressed_media WHERE (sha256 = ? OR sha256 = ?) AND created_at >= ?)`,
+            )
+            .bind(img.sha, part, img.mimeType, chunk, nowIso, img.sha, shortSha, supCutoffIso),
         );
         part += 1;
       }
@@ -478,8 +1342,11 @@ export async function writeAuditImages(env, memoryImages, previewImages) {
       } else {
         for (const s of stmts) await s.run();
       }
-    } catch (err) {
-      console.error("muse_audit_d1_image_write_error", String(err?.message || err));
+      if (await isMediaShaSuppressed(env, suppressedSet, img.sha)) {
+        await db.prepare("DELETE FROM audit_images WHERE sha256 = ?").bind(img.sha).run().catch(() => {});
+      }
+    } catch {
+      console.error("muse_audit_db_image_write_error");
     }
   }
 
@@ -487,7 +1354,7 @@ export async function writeAuditImages(env, memoryImages, previewImages) {
     const maxBytes = Math.max(1024, Number(env?.MAX_AUDIT_IMAGE_BYTES || DEFAULT_MAX_IMAGE_STORE_BYTES));
     const alwaysCheckCap = env?.MAX_AUDIT_IMAGE_BYTES != null;
     if (alwaysCheckCap || Math.random() < 0.1) {
-      const imgRetentionDays = Math.max(1, Number(env?.IMAGE_RETENTION_DAYS || DEFAULT_IMAGE_RETENTION_DAYS));
+      const imgRetentionDays = resolveRetentionDays(env?.IMAGE_RETENTION_DAYS, DEFAULT_IMAGE_RETENTION_DAYS);
       const imgCutoff = new Date(Date.now() - imgRetentionDays * 86400_000).toISOString();
       await db.prepare("DELETE FROM audit_images WHERE created_at < ?").bind(imgCutoff).run();
 
@@ -501,30 +1368,46 @@ export async function writeAuditImages(env, memoryImages, previewImages) {
           .run();
       }
     }
-  } catch (err) {
-    console.error("muse_audit_d1_image_prune_error", String(err?.message || err));
+  } catch {
+    console.error("muse_audit_db_image_prune_error");
   }
 }
 
-/** Read a cached preview image by sha256 from memory buffer or D1 chunks. */
-export async function readAuditImage(env, memoryImages, sha256) {
+/** Read a cached preview image by sha256 from memory buffer or D1/SQLite chunks, enforcing suppression & expiry. */
+export async function readAuditImage(env, memoryImages, sha256, suppressedSet = null) {
   const sha = String(sha256 || "").trim().toLowerCase();
   if (!/^[a-f0-9]{12,64}$/.test(sha)) return null;
+  if (await isMediaShaSuppressed(env, suppressedSet, sha)) {
+    if (memoryImages instanceof Map) memoryImages.delete(sha);
+    return null;
+  }
+
+  const imgRetentionDays = resolveRetentionDays(env?.IMAGE_RETENTION_DAYS, DEFAULT_IMAGE_RETENTION_DAYS);
+  const imgCutoffMs = Date.now() - imgRetentionDays * 86400_000;
+  const imgCutoffIso = new Date(imgCutoffMs).toISOString();
 
   if (memoryImages instanceof Map && memoryImages.has(sha)) {
     const hit = memoryImages.get(sha);
+    if (hit?.createdAt && hit.createdAt < imgCutoffMs) {
+      memoryImages.delete(sha);
+      return null;
+    }
     return { mimeType: hit.mimeType || "image/png", bytes: base64ToUint8(hit.data) };
   }
 
   const db = env?.AUDIT_DB;
   if (!db || typeof db.prepare !== "function") return null;
 
+  await ensureBaseAuditSchema(env);
   const res = await db
-    .prepare("SELECT mime_type, data_b64 FROM audit_images WHERE sha256 = ? ORDER BY part ASC")
+    .prepare("SELECT mime_type, data_b64, created_at FROM audit_images WHERE sha256 = ? ORDER BY part ASC")
     .bind(sha)
     .all();
   const rows = Array.isArray(res?.results) ? res.results : [];
   if (!rows.length) return null;
+  if (rows[0]?.created_at && String(rows[0].created_at) < imgCutoffIso) {
+    return null;
+  }
 
   const b64 = rows.map((r) => String(r.data_b64 || "")).join("");
   if (!b64) return null;
@@ -535,7 +1418,7 @@ function escapeLike(str) {
   return str.replace(/[\\%_]/g, (m) => `\\${m}`);
 }
 
-/** Query filtered audit logs + aggregate counts from D1 or fallback memory store. */
+/** Query filtered audit logs + aggregate counts from D1/SQLite or fallback memory store (with read-time retention cutoff). */
 export async function queryAuditLogs(env, memoryLogs, searchParams) {
   const rawLimit = Number(searchParams.get("limit") || 50);
   const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
@@ -548,12 +1431,17 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
   const decision = String(searchParams.get("decision") || "").trim();
   const category = String(searchParams.get("category") || "").trim();
   const model = String(searchParams.get("model") || "").trim();
+  const watch = String(searchParams.get("watch") || "").trim().toLowerCase();
   const q = String(searchParams.get("q") || "").trim();
+
+  const retentionDays = resolveRetentionDays(env?.LOG_RETENTION_DAYS, DEFAULT_LOG_RETENTION_DAYS);
+  const cutoffIso = new Date(Date.now() - retentionDays * 86400_000).toISOString();
 
   const db = env?.AUDIT_DB;
   if (db && typeof db.prepare === "function") {
-    const clauses = [];
-    const params = [];
+    await ensureBaseAuditSchema(env);
+    const clauses = ["ts >= ?"];
+    const params = [cutoffIso];
     if (afterId > 0) {
       clauses.push("id > ?");
       params.push(afterId);
@@ -570,6 +1458,13 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
       clauses.push("model = ?");
       params.push(model);
     }
+    if (watch === "any") {
+      clauses.push(`fields_json LIKE '%"risk\\_watch:%' ESCAPE '\\'`);
+    } else if (watch === "armed") {
+      clauses.push(`fields_json LIKE '%"risk\\_watch:armed"%' ESCAPE '\\'`);
+    } else if (watch === "followup") {
+      clauses.push(`fields_json LIKE '%"risk\\_watch:followup#%' ESCAPE '\\'`);
+    }
     if (q) {
       const pat = `%${escapeLike(q)}%`;
       const orClauses = [
@@ -582,8 +1477,9 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
         "error_msg LIKE ? ESCAPE '\\'",
         "images_json LIKE ? ESCAPE '\\'",
         "fields_json LIKE ? ESCAPE '\\'",
+        "scores_json LIKE ? ESCAPE '\\'",
       ];
-      params.push(pat, pat, pat, pat, pat, pat, pat, pat, pat);
+      params.push(pat, pat, pat, pat, pat, pat, pat, pat, pat, pat);
       const userMatch = /^u?(\d{1,12})$/i.exec(q);
       if (userMatch) {
         const uid = userMatch[1];
@@ -594,7 +1490,7 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
       }
       clauses.push(`(${orClauses.join(" OR ")})`);
     }
-    const whereSql = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const whereSql = `WHERE ${clauses.join(" AND ")}`;
 
     if (skipCount) {
       const rowsRes = await db
@@ -608,7 +1504,7 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
         limit,
         offset,
         summary: null,
-        items: rows.map(normalizeRow),
+        items: rows.map((r) => normalizeRow(r, env)),
       };
     }
 
@@ -627,11 +1523,13 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
             SUM(CASE WHEN decision = 'blocked' THEN 1 ELSE 0 END) AS blocked,
             SUM(CASE WHEN decision = 'allowed' THEN 1 ELSE 0 END) AS allowed,
             SUM(CASE WHEN decision = 'skipped' THEN 1 ELSE 0 END) AS skipped,
-            SUM(CASE WHEN decision IN ('fail_open', 'fail_closed', 'payload_too_large', 'unmoderated_post', 'upstream_failed') THEN 1 ELSE 0 END) AS special,
+            SUM(CASE WHEN decision IN ('fail_open', 'fail_closed', 'payload_too_large', 'unmoderated_post', 'upstream_failed', 'upstream_safety_refusal') THEN 1 ELSE 0 END) AS special,
+            SUM(CASE WHEN fields_json LIKE '%"risk\\_watch:%' ESCAPE '\\' THEN 1 ELSE 0 END) AS riskWatch,
             SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS last24h
-          FROM audit_logs`,
+          FROM audit_logs
+          WHERE ts >= ?`,
         )
-        .bind(since24h)
+        .bind(since24h, cutoffIso)
         .first(),
     ]);
 
@@ -647,24 +1545,47 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
         allowed: Number(summaryRes?.allowed || 0),
         skipped: Number(summaryRes?.skipped || 0),
         special: Number(summaryRes?.special || 0),
+        riskWatch: Number(summaryRes?.riskWatch || 0),
         last24h: Number(summaryRes?.last24h || 0),
       },
-      items: rows.map(normalizeRow),
+      items: rows.map((r) => normalizeRow(r, env)),
     };
   }
 
-  const all = Array.isArray(memoryLogs) ? memoryLogs : [];
+  const all = (Array.isArray(memoryLogs) ? memoryLogs : []).filter((r) => String(r?.ts || "") >= cutoffIso);
   const since24h = new Date(Date.now() - 86400_000).toISOString();
   const qLower = q.toLowerCase();
+  const hasWatchTag = (r, mode) => {
+    const arr = parseJsonSafe(r.fields_json, []);
+    if (!Array.isArray(arr)) return false;
+    if (mode === "armed") return arr.includes("risk_watch:armed");
+    if (mode === "followup") return arr.some((x) => typeof x === "string" && x.startsWith("risk_watch:followup#"));
+    return arr.some((x) => typeof x === "string" && x.startsWith("risk_watch:"));
+  };
   const filtered = all.filter((r) => {
     if (afterId > 0 && Number(r.id || 0) <= afterId) return false;
     if (decision && r.decision !== decision) return false;
     if (category && r.category !== category) return false;
     if (model && r.model !== model) return false;
+    if (watch === "any" && !hasWatchTag(r, "any")) return false;
+    if (watch === "armed" && !hasWatchTag(r, "armed")) return false;
+    if (watch === "followup" && !hasWatchTag(r, "followup")) return false;
     if (qLower) {
       const imgs = parseJsonSafe(r.images_json, []);
-      const pUsers = extractPixelUsers(imgs);
-      const hay = [r.prompt_text, r.model, r.path, r.category, r.client_ip, r.token_hint, r.error_msg, r.images_json, r.fields_json, ...pUsers]
+      const pUsers = extractPixelUsers(imgs, env);
+      const hay = [
+        r.prompt_text,
+        r.model,
+        r.path,
+        r.category,
+        r.client_ip,
+        r.token_hint,
+        r.error_msg,
+        r.images_json,
+        r.fields_json,
+        r.scores_json,
+        ...pUsers,
+      ]
         .join("\n")
         .toLowerCase();
       if (!hay.includes(qLower)) return false;
@@ -684,10 +1605,15 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
           blocked: all.filter((r) => r.decision === "blocked").length,
           allowed: all.filter((r) => r.decision === "allowed").length,
           skipped: all.filter((r) => r.decision === "skipped").length,
-          special: all.filter((r) => ["fail_open", "fail_closed", "payload_too_large", "unmoderated_post", "upstream_failed"].includes(r.decision)).length,
+          special: all.filter((r) =>
+            ["fail_open", "fail_closed", "payload_too_large", "unmoderated_post", "upstream_failed", "upstream_safety_refusal"].includes(
+              r.decision,
+            ),
+          ).length,
+          riskWatch: all.filter((r) => hasWatchTag(r, "any")).length,
           last24h: all.filter((r) => r.ts >= since24h).length,
         },
-    items: ordered.slice(offset, offset + limit).map(normalizeRow),
+    items: ordered.slice(offset, offset + limit).map((r) => normalizeRow(r, env)),
   };
 }
 
@@ -729,6 +1655,11 @@ export function renderAuditPanelHtml({ feishuEnabled = false } = {}) {
   .b-allowed { background: rgba(74,222,128,.14); color: var(--green); border: 1px solid rgba(74,222,128,.3); }
   .b-skipped { background: rgba(251,191,36,.15); color: var(--yellow); border: 1px solid rgba(251,191,36,.35); }
   .b-warn { background: rgba(251,146,60,.15); color: var(--orange); border: 1px solid rgba(251,146,60,.35); }
+  .b-watch { background: rgba(168,85,247,.16); color: #d8b4fe; border: 1px solid rgba(168,85,247,.4); }
+  .privacy-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: rgba(15,23,42,.85); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-size: 12px; color: var(--muted); }
+  .p-tag { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; background: #1e293b; border: 1px solid var(--border); color: #cbd5e1; font-size: 12px; }
+  .p-tag.ok { border-color: rgba(74,222,128,.35); color: var(--green); background: rgba(74,222,128,.08); }
+  .p-tag.warn { border-color: rgba(251,191,36,.4); color: var(--yellow); background: rgba(251,191,36,.1); }
   button.b-user { background: rgba(56,189,248,.14); color: var(--accent); border: 1px solid rgba(56,189,248,.38); border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 600; line-height: 1.4; }
   button.b-user:hover { background: rgba(56,189,248,.24); }
   button.b-task { background: rgba(148,163,184,.12); color: #cbd5e1; border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 500; line-height: 1.4; }
@@ -767,7 +1698,7 @@ export function renderAuditPanelHtml({ feishuEnabled = false } = {}) {
   <h1>AI-Guard 审核日志 <span id="store-pill" class="pill">-</span></h1>
   <div style="display:flex;gap:8px;align-items:center;">
     <span id="status-txt" class="pill">未连接</span>
-    <button id="logout-btn" class="hidden">更换令牌</button>
+    <button id="logout-btn" class="hidden">退出 / 更换令牌</button>
   </div>
 </header>
 <main>
@@ -787,27 +1718,37 @@ export function renderAuditPanelHtml({ feishuEnabled = false } = {}) {
   </section>
 
   <section id="app-view" class="hidden">
+    <div id="privacy-bar" class="privacy-bar"></div>
+
     <div class="grid">
-      <div class="stat"><div class="k">累计记录</div><div class="v" id="s-total">-</div></div>
+      <div class="stat"><div class="k">留存事件总数</div><div class="v" id="s-total">-</div></div>
       <div class="stat"><div class="k">已拦截 (Blocked)</div><div class="v" id="s-blocked" style="color:var(--red)">-</div></div>
-      <div class="stat"><div class="k">已放行 (Allowed)</div><div class="v" id="s-allowed" style="color:var(--green)">-</div></div>
-      <div class="stat"><div class="k">空载荷跳过</div><div class="v" id="s-skipped" style="color:var(--yellow)">-</div></div>
-      <div class="stat"><div class="k">降级 / 未覆盖</div><div class="v" id="s-special" style="color:var(--orange)">-</div></div>
-      <div class="stat"><div class="k">近 24 小时</div><div class="v" id="s-24h" style="color:var(--accent)">-</div></div>
+      <div class="stat"><div class="k" id="k-allowed">灰区/追踪放行</div><div class="v" id="s-allowed" style="color:var(--green)">-</div></div>
+      <div class="stat"><div class="k">RiskWatch 追踪</div><div class="v" id="s-riskwatch" style="color:#d8b4fe">-</div></div>
+      <div class="stat"><div class="k">报错 / 安全拒答</div><div class="v" id="s-special" style="color:var(--orange)">-</div></div>
+      <div class="stat"><div class="k">近 24 小时事件</div><div class="v" id="s-24h" style="color:var(--accent)">-</div></div>
     </div>
 
     <div class="toolbar">
       <select id="f-decision">
         <option value="">全部状态</option>
         <option value="blocked">仅看已拦截</option>
-        <option value="allowed">仅看已放行</option>
-        <option value="skipped">空载荷跳过</option>
+        <option value="allowed">仅看灰区/已放行</option>
+        <option value="upstream_safety_refusal">上游安全拒答</option>
+        <option value="upstream_failed">上游失败 (Failed)</option>
         <option value="fail_open">故障降级放行</option>
         <option value="fail_closed">故障拦截</option>
-        <option value="upstream_failed">上游失败 (Failed)</option>
+        <option value="payload_too_large">载荷超限 (413)</option>
+        <option value="skipped">空载荷跳过</option>
         <option value="unmoderated_post">未覆盖 POST</option>
       </select>
-      <input id="f-q" type="search" placeholder="搜索用户名(u24287) / 任务ID / 提示词 / 模型..." style="flex:1;min-width:220px;" />
+      <select id="f-watch">
+        <option value="">全部追踪类型</option>
+        <option value="any">仅看 RiskWatch 追踪</option>
+        <option value="armed">仅看触发源 (Armed)</option>
+        <option value="followup">仅看后续轮次 (Follow-up)</option>
+      </select>
+      <input id="f-q" type="search" placeholder="搜索用户ID(例 u10001) / 任务ID / 提示词 / 模型..." style="flex:1;min-width:220px;" />
       <select id="f-limit">
         <option value="50">最近 50 条</option>
         <option value="100">最近 100 条</option>
@@ -841,8 +1782,10 @@ export function renderAuditPanelHtml({ feishuEnabled = false } = {}) {
 </div>
 <script>
 const TOKEN_KEY = "mg_admin_token";
-let state = { offset: 0, lastData: null, timer: null };
+let state = { offset: 0, lastData: null, timer: null, abortCtrl: null, sessionGen: 0 };
 const imgBlobCache = new Map();
+const imgInflight = new Map();
+const exportBlobUrls = [];
 
 function esc(v) {
   return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -859,47 +1802,86 @@ function fmtTs(iso) {
   } catch { return String(iso || ""); }
 }
 function badgeClass(dec) {
-  if (dec === "blocked") return "b-blocked";
+  if (dec === "blocked" || dec === "upstream_safety_refusal") return "b-blocked";
   if (dec === "allowed") return "b-allowed";
   if (dec === "skipped") return "b-skipped";
   return "b-warn";
 }
 function badgeText(dec) {
-  const map = { blocked: "已拦截", allowed: "已放行", skipped: "空载荷跳过", fail_open: "故障放行", fail_closed: "故障拦截", payload_too_large: "超限", unmoderated_post: "未审POST", upstream_failed: "上游失败" };
+  const map = { blocked: "已拦截", allowed: "已放行", skipped: "空载荷跳过", fail_open: "故障放行", fail_closed: "故障拦截", payload_too_large: "超限", unmoderated_post: "未审POST", upstream_failed: "上游失败", upstream_safety_refusal: "上游安全拒答" };
   return map[dec] || dec;
 }
 function getToken() { return localStorage.getItem(TOKEN_KEY) || ""; }
 
+function revokeCachedBlobs() {
+  imgInflight.clear();
+  for (const objUrl of imgBlobCache.values()) {
+    try { URL.revokeObjectURL(objUrl); } catch {}
+  }
+  imgBlobCache.clear();
+  while (exportBlobUrls.length > 0) {
+    try { URL.revokeObjectURL(exportBlobUrls.pop()); } catch {}
+  }
+}
+
+function clearSensitiveUiState() {
+  state.sessionGen += 1;
+  if (state.abortCtrl) { state.abortCtrl.abort(); state.abortCtrl = null; }
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  const ar = document.getElementById("auto-refresh");
+  if (ar) ar.checked = false;
+  revokeCachedBlobs();
+  state.lastData = null;
+  state.offset = 0;
+  document.getElementById("log-list").innerHTML = "";
+  document.getElementById("privacy-bar").innerHTML = "";
+  document.getElementById("token-input").value = "";
+  document.getElementById("f-q").value = "";
+  closeLightbox();
+}
+
 async function loadLogs() {
+  if (state.abortCtrl) state.abortCtrl.abort();
+  const ac = new AbortController();
+  state.abortCtrl = ac;
+  state.sessionGen += 1;
+  const gen = state.sessionGen;
+  revokeCachedBlobs();
   const tok = getToken();
   const params = new URLSearchParams();
   params.set("limit", document.getElementById("f-limit").value);
   params.set("offset", String(state.offset));
   const dec = document.getElementById("f-decision").value;
+  const watch = document.getElementById("f-watch").value;
   const q = document.getElementById("f-q").value.trim();
   if (dec) params.set("decision", dec);
+  if (watch) params.set("watch", watch);
   if (q) params.set("q", q);
 
   document.getElementById("status-txt").textContent = "加载中...";
   try {
-    const fetchOpts = { credentials: "same-origin" };
+    const fetchOpts = { credentials: "same-origin", signal: ac.signal };
     if (tok) fetchOpts.headers = { Authorization: "Bearer " + tok };
     const res = await fetch("/_guard/logs?" + params.toString(), fetchOpts);
+    if (state.abortCtrl !== ac) return;
     if (res.status === 401) {
       if (tok) localStorage.removeItem(TOKEN_KEY);
       showAuth(tok ? "令牌无效或已过期，请重新登录" : "");
       return;
     }
     const data = await res.json();
+    if (state.abortCtrl !== ac || state.sessionGen !== gen) return;
     if (!data.ok) throw new Error(data?.error?.message || "加载失败");
     state.lastData = data;
-    renderDashboard(data);
+    renderDashboard(data, gen, ac.signal);
   } catch (err) {
+    if (err?.name === "AbortError") return;
     document.getElementById("status-txt").textContent = "错误: " + (err.message || err);
   }
 }
 
 function showAuth(msg = "") {
+  clearSensitiveUiState();
   document.getElementById("app-view").classList.add("hidden");
   document.getElementById("logout-btn").classList.add("hidden");
   document.getElementById("auth-view").classList.remove("hidden");
@@ -907,18 +1889,36 @@ function showAuth(msg = "") {
   document.getElementById("status-txt").textContent = "未认证";
 }
 
-function renderDashboard(data) {
+function renderDashboard(data, gen = state.sessionGen, signal = undefined) {
   document.getElementById("auth-view").classList.add("hidden");
   document.getElementById("app-view").classList.remove("hidden");
   document.getElementById("logout-btn").classList.remove("hidden");
-  document.getElementById("store-pill").textContent = "存储: " + (data.source === "d1" ? "Cloudflare D1" : "Memory");
+  const engineMap = { sqlite: "SQLite (WAL)", d1: "Cloudflare D1", memory: "Memory" };
+  const engKey = data.storageEngine || data.source || "memory";
+  document.getElementById("store-pill").textContent = "存储: " + (engineMap[engKey] || engKey);
   document.getElementById("status-txt").textContent = "已更新 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+
+  const p = data.privacy || {};
+  const zeroSafe = !p.chatLogAllowed && !p.mediaLogAllowed;
+  document.getElementById("k-allowed").textContent = zeroSafe ? "灰区/追踪放行" : "已放行 (Allowed)";
+  const pbar = document.getElementById("privacy-bar");
+  pbar.innerHTML = [
+    zeroSafe
+      ? '<span class="p-tag ok">🛡️ 正常请求零留痕（仅记拦截/灰区/报错）</span>'
+      : '<span class="p-tag warn">📝 全量放行日志已开启（调试态）</span>',
+    p.riskWatchEscalation !== false
+      ? '<span class="p-tag">🕵️ RiskWatch 单会话追踪: ' + Math.round((p.riskWatchTtlSec || 1800) / 60) + 'm / ' + (p.riskWatchMaxFollowups || 15) + '轮</span>'
+      : '<span class="p-tag">🕵️ RiskWatch: 已关闭</span>',
+    '<span class="p-tag">🔑 敏感凭据自动脱敏</span>',
+    '<span class="p-tag">🛑 CSAM/硬拒原图零落盘</span>',
+    '<span class="p-tag">🧹 留存上限: 日志 ' + (p.logRetentionDays || 3) + 'd / 图片 ' + (p.imageRetentionDays || 2) + 'd</span>'
+  ].join("");
 
   const s = data.summary || {};
   document.getElementById("s-total").textContent = s.total ?? 0;
   document.getElementById("s-blocked").textContent = s.blocked ?? 0;
   document.getElementById("s-allowed").textContent = s.allowed ?? 0;
-  document.getElementById("s-skipped").textContent = s.skipped ?? 0;
+  document.getElementById("s-riskwatch").textContent = s.riskWatch ?? 0;
   document.getElementById("s-special").textContent = s.special ?? 0;
   document.getElementById("s-24h").textContent = s.last24h ?? 0;
 
@@ -965,24 +1965,40 @@ function renderDashboard(data) {
       const sha = im.sha256 ? String(im.sha256) : "";
       const mimeLower = String(im.mimeType || "").toLowerCase();
       const isImg = (!mimeLower || mimeLower.startsWith("image/")) && !mimeLower.includes("svg");
-      const remoteOk = Boolean(href && im.status === "ok");
+      const purgedCsam = im.status === "purged_csam_policy";
+      const approvedStatus = !im.status || im.status === "ok";
+      const isExternalSource = String(im.source || "") === "url";
+      const hadRedactedQuery = Boolean(href && href.includes("_redacted=1"));
+      const remoteOnly = Boolean(!purgedCsam && isImg && isExternalSource && href && approvedStatus && !hadRedactedQuery);
+      const canAutoPreview = Boolean(!purgedCsam && isImg && !isExternalSource && sha && approvedStatus);
+      const safeLinkHref = !purgedCsam && approvedStatus && !hadRedactedQuery ? href : "";
       const cap = [im.status, im.bytes ? Math.round(im.bytes/1024) + "KB" : "", im.mimeType ? im.mimeType.replace("image/", "") : ""].filter(Boolean).join(" · ");
-      const fullInfo = [im.source, im.field, im.filename, im.mimeType, im.bytes ? Math.round(im.bytes/1024) + "KB" : "", im.status, sha ? "#" + sha : ""].filter(Boolean).join(" · ");
-      const canPreview = Boolean(isImg && (sha || remoteOk));
+      const fullInfo = [im.source, im.field, im.filename, im.mimeType, im.bytes ? Math.round(im.bytes/1024) + "KB" : "", im.status, sha ? "#" + sha.slice(0, 16) : ""].filter(Boolean).join(" · ");
       return '<div class="thumb-card">' +
-        (canPreview
-          ? '<div class="thumb-wrap" data-source="' + esc(im.source || "") + '" data-sha="' + esc(sha) + '" data-url="' + esc(remoteOk ? href : "") + '" data-info="' + esc(fullInfo) + '">' +
+        (canAutoPreview
+          ? '<div class="thumb-wrap" data-source="' + esc(im.source || "") + '" data-sha="' + esc(sha) + '" data-info="' + esc(fullInfo) + '">' +
               '<span class="thumb-ph mono">加载预览...</span>' +
             '</div>'
-          : '<div class="thumb-wrap" style="cursor:default;"><span class="thumb-ph mono">' + esc(!isImg ? (im.filename || im.mimeType || "附件") : (im.status || "无图")) + '</span></div>') +
+          : remoteOnly
+            ? '<div class="thumb-wrap ext-preview-btn" data-url="' + esc(safeLinkHref) + '" data-info="' + esc(fullInfo) + '" title="点击手动加载外部图片（防自动暴露审查员IP）">' +
+                '<span class="thumb-ph mono" style="color:var(--accent)">点击加载外部图</span>' +
+              '</div>'
+            : '<div class="thumb-wrap" style="cursor:default;"><span class="thumb-ph mono">' + esc(purgedCsam ? "🛑 已零落盘销毁" : (hadRedactedQuery ? "🔒 签名URL已脱敏" : (!isImg ? (im.filename || im.mimeType || "附件") : (im.status || "无图")))) + '</span></div>') +
         '<div class="thumb-cap mono" title="' + esc(fullInfo) + '">' + esc(cap || ("图" + (idx+1))) + '</div>' +
-        (href ? '<a class="thumb-cap mono" href="' + esc(href) + '" target="_blank" rel="noopener noreferrer">原图链接 ↗</a>' : '') +
+        (safeLinkHref ? '<a class="thumb-cap mono" href="' + esc(safeLinkHref) + '" target="_blank" rel="noopener noreferrer">原图链接 ↗</a>' : '') +
       '</div>';
     }).join("") + '</div>' : "";
 
     const promptBody = r.promptText
       ? '<div class="prompt-box">' + esc(r.promptText) + (r.promptLen > 4000 ? "\\n...[已截断，原长 " + r.promptLen + " 字符]" : "") + '</div>'
-      : '<div style="color:var(--muted);font-size:12px;">(无正向文本提示词)</div>';
+      : '<div style="color:var(--muted);font-size:12px;">(无正向文本提示词或已按零留痕策略擦除)</div>';
+
+    const rawFields = Array.isArray(r.fields) ? r.fields : [];
+    const watchArmed = rawFields.includes("risk_watch:armed");
+    const watchFollow = rawFields.find((f) => String(f).startsWith("risk_watch:followup#")) || "";
+    const watchBadgeHtml =
+      (watchArmed ? '<span class="badge b-watch mono">🎯 触发追踪</span>' : '') +
+      (watchFollow ? '<span class="badge b-watch mono">👁️ ' + esc(watchFollow.replace("risk_watch:", "")) + '</span>' : '');
 
     const usersHtml = Array.isArray(r.pixelUsers) && r.pixelUsers.length
       ? r.pixelUsers.map((u) => '<button type="button" class="badge b-user user-filter-btn mono" data-user="' + esc(u) + '" title="点击筛选用户 ' + esc(u) + '">用户:' + esc(u) + '</button>').join("")
@@ -997,6 +2013,7 @@ function renderDashboard(data) {
     return '<div class="row">' +
       '<div class="row-top">' +
         '<span class="badge ' + badgeClass(r.decision) + '">' + esc(badgeText(r.decision)) + '</span>' +
+        watchBadgeHtml +
         usersHtml +
         relayUidHtml +
         taskBtnHtml +
@@ -1012,61 +2029,74 @@ function renderDashboard(data) {
       (scoresHtml ? '<div class="meta">' + scoresHtml + '</div>' : '') +
       '<div class="meta">' +
         '<span class="mono">审核:' + esc(r.provider || "-") + '</span>' +
-        '<span class="mono">字段:' + esc((r.fields || []).join(", ") || "-") + '</span>' +
+        '<span class="mono">字段:' + esc(rawFields.join(", ") || "-") + '</span>' +
         (r.clientIp ? '<span class="mono">IP:' + esc(r.clientIp) + '</span>' : '') +
         (r.tokenHint ? '<span class="mono">Key:' + esc(r.tokenHint) + '</span>' : '') +
       '</div>' +
     '</div>';
   }).join("");
-  hydrateThumbnails();
+  hydrateThumbnails(gen, signal);
 }
 
-async function resolveThumbSrc(source, sha, url) {
-  if (sha) {
-    if (imgBlobCache.has(sha)) return imgBlobCache.get(sha);
+async function resolveThumbSrc(sha, gen, signal) {
+  if (!sha || state.sessionGen !== gen) return "";
+  if (imgBlobCache.has(sha)) return imgBlobCache.get(sha);
+  const inflightKey = gen + ":" + sha;
+  if (imgInflight.has(inflightKey)) return imgInflight.get(inflightKey);
+  const p = (async () => {
     const tok = getToken();
     try {
-      const fetchOpts = { credentials: "same-origin" };
+      const fetchOpts = { credentials: "same-origin", ...(signal ? { signal } : {}) };
       if (tok) fetchOpts.headers = { Authorization: "Bearer " + tok };
       const res = await fetch("/_guard/image?sha=" + encodeURIComponent(sha), fetchOpts);
+      if (state.sessionGen !== gen) return "";
       if (res.ok) {
         const ct = String(res.headers.get("content-type") || "").toLowerCase();
         if (ct.startsWith("image/") && !ct.includes("svg")) {
-          const objUrl = URL.createObjectURL(await res.blob());
+          const blob = await res.blob();
+          if (state.sessionGen !== gen) return "";
+          if (imgBlobCache.has(sha)) return imgBlobCache.get(sha);
+          const objUrl = URL.createObjectURL(blob);
           imgBlobCache.set(sha, objUrl);
           return objUrl;
         }
       }
-    } catch {}
-  }
-  if (url && source === "url") return url;
-  return "";
+    } catch {} finally {
+      imgInflight.delete(inflightKey);
+    }
+    return "";
+  })();
+  imgInflight.set(inflightKey, p);
+  return p;
 }
 
-async function hydrateThumbnails() {
-  const wraps = document.querySelectorAll(".thumb-wrap[data-sha], .thumb-wrap[data-url]");
+function mountPreviewImage(wrap, src, info, externalUrl) {
+  const img = document.createElement("img");
+  img.alt = info || "参考图";
+  img.loading = "lazy";
+  if (src.startsWith("http")) img.referrerPolicy = "no-referrer";
+  img.onerror = () => {
+    wrap.innerHTML = '<span class="thumb-ph mono">加载失败</span>';
+  };
+  img.src = src;
+  wrap.innerHTML = "";
+  wrap.appendChild(img);
+  wrap.onclick = () => openLightbox(src, info, externalUrl);
+}
+
+async function hydrateThumbnails(gen = state.sessionGen, signal = undefined) {
+  const wraps = document.querySelectorAll(".thumb-wrap[data-sha]");
   for (const wrap of wraps) {
-    const source = wrap.dataset.source || "";
     const sha = wrap.dataset.sha || "";
-    const url = wrap.dataset.url || "";
     const info = wrap.dataset.info || "";
-    if (!sha && !url) continue;
-    resolveThumbSrc(source, sha, url).then((src) => {
+    if (!sha) continue;
+    resolveThumbSrc(sha, gen, signal).then((src) => {
+      if (state.sessionGen !== gen || !wrap.isConnected) return;
       if (!src) {
         wrap.innerHTML = '<span class="thumb-ph mono">暂无缓存</span>';
         return;
       }
-      const img = document.createElement("img");
-      img.alt = info || "参考图";
-      img.loading = "lazy";
-      if (src.startsWith("http")) img.referrerPolicy = "no-referrer";
-      img.onerror = () => {
-        wrap.innerHTML = '<span class="thumb-ph mono">加载失败</span>';
-      };
-      img.src = src;
-      wrap.innerHTML = "";
-      wrap.appendChild(img);
-      wrap.onclick = () => openLightbox(src, info, url);
+      mountPreviewImage(wrap, src, info, "");
     });
   }
 }
@@ -1081,6 +2111,7 @@ function openLightbox(src, info, url) {
     link.href = url;
     link.classList.remove("hidden");
   } else {
+    link.removeAttribute("href");
     link.classList.add("hidden");
   }
   lb.classList.remove("hidden");
@@ -1088,6 +2119,10 @@ function openLightbox(src, info, url) {
 function closeLightbox() {
   document.getElementById("lightbox").classList.add("hidden");
   document.getElementById("lb-img").removeAttribute("src");
+  document.getElementById("lb-cap").textContent = "";
+  const link = document.getElementById("lb-link");
+  link.removeAttribute("href");
+  link.classList.add("hidden");
 }
 document.getElementById("lb-close").onclick = closeLightbox;
 document.getElementById("lightbox").onclick = (e) => { if (e.target.id === "lightbox") closeLightbox(); };
@@ -1103,16 +2138,37 @@ document.getElementById("login-btn").onclick = () => {
 document.getElementById("token-input").addEventListener("keydown", (e) => { if (e.key === "Enter") document.getElementById("login-btn").click(); });
 document.getElementById("logout-btn").onclick = async () => {
   localStorage.removeItem(TOKEN_KEY);
-  await fetch("/_guard/feishu/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
-  showAuth();
+  clearSensitiveUiState();
+  let logoutOk = false;
+  try {
+    const res = await fetch("/_guard/feishu/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    logoutOk = res.ok;
+  } catch {
+    logoutOk = false;
+  }
+  showAuth(logoutOk ? "" : "本地令牌已清除，但服务端会话注销请求未完成，请重试或手动清理浏览器 Cookie");
 };
 document.getElementById("refresh-btn").onclick = () => loadLogs();
 document.getElementById("f-decision").onchange = () => { state.offset = 0; loadLogs(); };
+document.getElementById("f-watch").onchange = () => { state.offset = 0; loadLogs(); };
 document.getElementById("f-limit").onchange = () => { state.offset = 0; loadLogs(); };
 document.getElementById("f-q").addEventListener("keydown", (e) => { if (e.key === "Enter") { state.offset = 0; loadLogs(); } });
 document.getElementById("prev-btn").onclick = () => { state.offset = Math.max(0, state.offset - Number(document.getElementById("f-limit").value)); loadLogs(); };
 document.getElementById("next-btn").onclick = () => { state.offset += Number(document.getElementById("f-limit").value); loadLogs(); };
 document.getElementById("log-list").addEventListener("click", (e) => {
+  const extWrap = e.target.closest(".ext-preview-btn");
+  if (extWrap) {
+    const extUrl = extWrap.dataset.url || "";
+    const info = extWrap.dataset.info || "";
+    extWrap.classList.remove("ext-preview-btn");
+    if (extUrl) mountPreviewImage(extWrap, extUrl, info, extUrl);
+    return;
+  }
   const btn = e.target.closest(".user-filter-btn");
   if (!btn) return;
   const u = btn.dataset.user || "";
@@ -1129,10 +2185,13 @@ document.getElementById("auto-refresh").onchange = (e) => {
 document.getElementById("export-btn").onclick = () => {
   if (!state.lastData) return;
   const blob = new Blob([JSON.stringify(state.lastData, null, 2)], { type: "application/json" });
+  const objUrl = URL.createObjectURL(blob);
+  exportBlobUrls.push(objUrl);
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
+  a.href = objUrl;
   a.download = "ai-guard-logs-" + new Date().toISOString().slice(0,19).replace(/[:T]/g,"-") + ".json";
   a.click();
+  setTimeout(() => { try { URL.revokeObjectURL(objUrl); } catch {} }, 5000);
 };
 
 loadLogs();

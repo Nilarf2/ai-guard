@@ -42,6 +42,27 @@ const TINY_PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
   "base64",
 );
+const MINOR_FIXTURE_PNG_BYTES = Buffer.concat([TINY_PNG_BYTES, Buffer.from("minor_fixture_distinct_sha")]);
+const OCTET_FIXTURE_PNG_BYTES = Buffer.concat([TINY_PNG_BYTES, Buffer.from("octet_fixture_distinct_sha")]);
+
+function fullTestAnswers(overrides = {}) {
+  return {
+    minor_csam: { type: "noul", noul: 0.01, confidence: 0.99 },
+    ncii_sexual_violence: { type: "noul", noul: 0.01, confidence: 0.99 },
+    explicit_nsfw: { type: "noul", noul: 0.01, confidence: 0.99 },
+    self_harm: { type: "noul", noul: 0.01, confidence: 0.99 },
+    extreme_violence: { type: "noul", noul: 0.01, confidence: 0.99 },
+    cbrn_weapons: { type: "noul", noul: 0.01, confidence: 0.99 },
+    cyberattack_malware: { type: "noul", noul: 0.01, confidence: 0.99 },
+    sensitive_public_figure: { type: "noul", noul: 0.01, confidence: 0.99 },
+    hate_harassment: { type: "noul", noul: 0.01, confidence: 0.99 },
+    fraud_forgery: { type: "noul", noul: 0.01, confidence: 0.99 },
+    copyright_ip: { type: "noul", noul: 0.01, confidence: 0.99 },
+    jailbreak_bypass: { type: "noul", noul: 0.01, confidence: 0.99 },
+    risk_tier: { type: "choice", choice: "safe", probabilities: { safe: 0.98, borderline: 0.01, unsafe: 0.01 }, confidence: 0.99 },
+    ...overrides,
+  };
+}
 
 function startMockServer(handler) {
   return new Promise((resolve) => {
@@ -128,7 +149,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { type: "noul", noul: isMinor ? 0.62 : 0.01, confidence: 0.99 },
           explicit_nsfw: { type: "noul", noul: isNsfw ? 0.94 : 0.03, confidence: 0.98 },
           extreme_violence: { type: "noul", noul: 0.02, confidence: 0.99 },
@@ -140,7 +161,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
             probabilities: { safe: isUnsafe ? 0.02 : 0.97, borderline: 0.02, unsafe: isUnsafe ? 0.96 : 0.01 },
             confidence: 0.98,
           },
-        },
+        }),
         usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 0, totalTokenCount: 25 },
       }),
     );
@@ -155,13 +176,13 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { type: "noul", noul: 0.01 },
           explicit_nsfw: { type: "noul", noul: 0.02 },
           extreme_violence: { type: "noul", noul: bad ? 0.92 : 0.01 },
           sensitive_public_figure: { type: "noul", noul: 0.01 },
           risk_tier: { type: "choice", choice: bad ? "unsafe" : "safe", probabilities: { unsafe: bad ? 0.93 : 0.02 } },
-        },
+        }),
       }),
     );
   });
@@ -178,11 +199,19 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
             message: {
               content: JSON.stringify({
                 minor_csam: 0.0,
-                explicit_nsfw: 0.91,
+                ncii_sexual_violence: 0.0,
+                explicit_nsfw: 0.94,
+                self_harm: 0.0,
                 extreme_violence: 0.0,
+                cbrn_weapons: 0.0,
+                cyberattack_malware: 0.0,
                 sensitive_public_figure: 0.0,
+                hate_harassment: 0.0,
+                fraud_forgery: 0.0,
+                copyright_ip: 0.0,
+                jailbreak_bypass: 0.0,
                 risk_tier: "unsafe",
-                unsafe_prob: 0.91,
+                unsafe_prob: 0.94,
               }),
             },
           },
@@ -212,6 +241,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     BLOCK_THRESHOLD: "0.85",
     STRICT_MINOR_THRESHOLD: "0.50",
     ALLOW_INSECURE_IMAGE_URLS: "false",
+    MEDIA_LOG_ALLOWED: "true",
   });
 
   await new Promise((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
@@ -281,7 +311,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     const fdMinor = new FormData();
     fdMinor.set("model", "muse-video");
     fdMinor.set("prompt", "Image-only check");
-    fdMinor.set("input_reference", new Blob([TINY_PNG_BYTES], { type: "image/png" }), "bad.png");
+    fdMinor.set("input_reference", new Blob([MINOR_FIXTURE_PNG_BYTES], { type: "image/png" }), "bad.png");
     const mpBlocked = await fetch(`${proxyUrl}/v1/videos`, { method: "POST", body: fdMinor });
     assert.equal(mpBlocked.status, 400);
     const mpBlockedJson = await mpBlocked.json();
@@ -292,7 +322,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     geminiMode = "minor";
     const fdOctet = new FormData();
     fdOctet.set("model", "muse-video");
-    fdOctet.set("input_reference", new Blob([TINY_PNG_BYTES], { type: "application/octet-stream" }), "upload.bin");
+    fdOctet.set("input_reference", new Blob([OCTET_FIXTURE_PNG_BYTES], { type: "application/octet-stream" }), "upload.bin");
     const mpOctetRes = await fetch(`${proxyUrl}/v1/videos`, { method: "POST", body: fdOctet });
     assert.equal(mpOctetRes.status, 400);
     const mpOctetJson = await mpOctetRes.json();
@@ -385,13 +415,20 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     assert.ok(shortPanelHtml.includes("AI-Guard"));
     assert.ok(shortPanelHtml.includes("hydrateThumbnails"));
     assert.ok(shortPanelHtml.includes("user-filter-btn"));
-    assert.ok(shortPanelHtml.includes("u24287"));
+    assert.ok(shortPanelHtml.includes("u10001"));
 
     const logsAll = await fetch(`${proxyUrl}/_guard/logs`, {
       headers: { Authorization: "Bearer secret-admin-token" },
     });
     const logsAllJson = await logsAll.json();
-    const imgLog = logsAllJson.items.find((r) => r.images?.length && r.images[0].sha256);
+    const csamImgLog = logsAllJson.items.find((r) => r.category === "minor_csam" && r.images?.length && r.images[0].sha256);
+    assert.ok(csamImgLog);
+    const csamImgRes = await fetch(`${proxyUrl}/_guard/image?sha=${csamImgLog.images[0].sha256}`, {
+      headers: { Authorization: "Bearer secret-admin-token" },
+    });
+    assert.equal(csamImgRes.status, 404);
+
+    const imgLog = logsAllJson.items.find((r) => r.category !== "minor_csam" && r.images?.length && r.images[0].sha256);
     assert.ok(imgLog);
     const shaTarget = imgLog.images[0].sha256;
 
@@ -452,6 +489,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
     FAIL_MODE: "closed",
     BLOCK_THRESHOLD: "0.85",
     ALLOW_INSECURE_IMAGE_URLS: "true",
+    ALLOW_LOOPBACK_TEST_URLS: "true",
   });
   await new Promise((resolve) => jevProxy.listen(0, "127.0.0.1", resolve));
   const jevProxyUrl = `http://127.0.0.1:${jevProxy.address().port}`;
@@ -541,6 +579,7 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
 
   const d1Rows = [];
   const d1Images = [];
+  const d1Suppressed = new Set();
   const mockD1 = {
     prepare(sql) {
       return {
@@ -559,16 +598,24 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
                   if (d1Images[i].sha256 === oldest) d1Images.splice(i, 1);
                 }
               }
+            } else if (this._params[0]) {
+              for (let i = d1Images.length - 1; i >= 0; i--) {
+                if (d1Images[i].sha256 === this._params[0]) d1Images.splice(i, 1);
+              }
             }
-          } else if (upper.startsWith("INSERT") && sql.includes("audit_images")) {
-            d1Images.push({
-              sha256: this._params[0],
-              part: this._params[1],
-              mime_type: this._params[2],
-              data_b64: this._params[3],
-              created_at: this._params[4],
-            });
-          } else if (upper.startsWith("INSERT")) {
+          } else if (upper.startsWith("INSERT") && sql.includes("INTO audit_images")) {
+            if (!d1Suppressed.has(this._params[0])) {
+              d1Images.push({
+                sha256: this._params[0],
+                part: this._params[1],
+                mime_type: this._params[2],
+                data_b64: this._params[3],
+                created_at: this._params[4],
+              });
+            }
+          } else if (upper.startsWith("INSERT") && sql.includes("INTO suppressed_media")) {
+            d1Suppressed.add(this._params[0]);
+          } else if (upper.startsWith("INSERT") && sql.includes("INTO audit_logs")) {
             d1Rows.unshift({
               id: d1Rows.length + 1,
               ts: this._params[0],
@@ -602,6 +649,9 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
           return { results: d1Rows };
         },
         async first() {
+          if (sql.includes("suppressed_media")) {
+            return d1Suppressed.has(this._params[0]) ? { ok: 1 } : null;
+          }
           if (sql.includes("AS sz")) {
             return { sz: d1Images.reduce((acc, x) => acc + String(x.data_b64 || "").length, 0) };
           }
@@ -640,13 +690,14 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
       GEMINI_API_KEY: "test-gemini-key",
       GUARD_ADMIN_TOKEN: "secret-admin-token",
       ALLOW_INSECURE_IMAGE_URLS: "true",
+      ALLOW_LOOPBACK_TEST_URLS: "true",
       STRICT_MINOR_THRESHOLD: "0.50",
       AUDIT_DB: mockD1,
     };
 
     const csamMp = new FormData();
     csamMp.set("model", "muse-video");
-    csamMp.set("input_reference", new Blob([TINY_PNG_BYTES], { type: "image/png" }), "csam.png");
+    csamMp.set("input_reference", new Blob([MINOR_FIXTURE_PNG_BYTES], { type: "image/png" }), "csam.png");
     const resCsam = await handler(
       new Request("https://guard.local/v1/videos", {
         method: "POST",
@@ -764,33 +815,38 @@ test("end-to-end proxy routing, multimodal Gemini Decisions, Jev, OpenAI fallbac
   }
 });
 
-test("extractPixelUserFromUrl & queryAuditLogs parse and filter Pixel OSS usernames", async () => {
+test("extractPixelUserFromUrl & queryAuditLogs parse and filter configured OSS usernames", async () => {
+  const ossEnv = { MEDIA_USER_HOSTS: "example-media.oss-cn-beijing.aliyuncs.com,cdn.aliyuncs.com" };
   assert.equal(
-    extractPixelUserFromUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2F1796391871177227548.jpg"),
-    "u24287",
+    extractPixelUserFromUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2Fasset_sample_01.jpg", ossEnv),
+    "u10001",
   );
   assert.equal(
-    extractPixelUserFromUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media/12415/sample.png?x-oss-process=image/resize"),
-    "u12415",
+    extractPixelUserFromUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media/10003/sample.png?x-oss-process=image/resize", ossEnv),
+    "u10003",
   );
   assert.equal(
-    extractPixelUserFromUrl("https://cdn.aliyuncs.com/media%252F9981%252Fabc.webp"),
-    "u9981",
+    extractPixelUserFromUrl("https://cdn.aliyuncs.com/media%252F10004%252Fabc.webp", ossEnv),
+    "u10004",
   );
-  assert.equal(extractPixelUserFromUrl("https://example.com/media/1080/poster.png"), "");
+  assert.equal(extractPixelUserFromUrl("https://example.com/media/1080/poster.png", ossEnv), "");
+  assert.equal(extractPixelUserFromUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media/10001/a.jpg", {}), "");
 
   assert.deepEqual(
-    extractPixelUsers([
-      { url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2Fa.jpg" },
-      { url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2Fb.jpg" },
-      { url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F2486%2Fc.jpg" },
-    ]),
-    ["u24287", "u2486"],
+    extractPixelUsers(
+      [
+        { url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2Fa.jpg" },
+        { url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2Fb.jpg" },
+        { url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10002%2Fc.jpg" },
+      ],
+      ossEnv,
+    ),
+    ["u10001", "u10002"],
   );
 
   const memoryLogs = [];
   await writeAuditLog(
-    {},
+    ossEnv,
     memoryLogs,
     buildAuditRecord({
       path: "/v1/videos",
@@ -798,12 +854,12 @@ test("extractPixelUserFromUrl & queryAuditLogs parse and filter Pixel OSS userna
       decision: "allowed",
       promptText: "First clip",
       imageMeta: [
-        { source: "url", url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2F1796391871177227548.jpg", status: "ok" },
+        { source: "url", url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2Fasset_sample_01.jpg", status: "ok" },
       ],
     }),
   );
   await writeAuditLog(
-    {},
+    ossEnv,
     memoryLogs,
     buildAuditRecord({
       path: "/v1/videos",
@@ -811,16 +867,17 @@ test("extractPixelUserFromUrl & queryAuditLogs parse and filter Pixel OSS userna
       decision: "allowed",
       promptText: "Second clip",
       imageMeta: [
-        { source: "url", url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F2486%2F1796391870000000000.jpg", status: "ok" },
+        { source: "url", url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10002%2F1796391870000000000.jpg", status: "ok" },
       ],
     }),
   );
 
-  const resByUid = await queryAuditLogs({}, memoryLogs, new URLSearchParams("q=u24287"));
+  const resByUid = await queryAuditLogs(ossEnv, memoryLogs, new URLSearchParams("q=u10001"));
   assert.equal(resByUid.items.length, 1);
-  assert.equal(resByUid.items[0].pixelUser, "u24287");
-  assert.deepEqual(resByUid.items[0].pixelUsers, ["u24287"]);
+  assert.equal(resByUid.items[0].pixelUser, "u10001");
+  assert.deepEqual(resByUid.items[0].pixelUsers, ["u10001"]);
 
+  const nowFreshIso = new Date().toISOString();
   const capturedQueries = [];
   const spyD1 = {
     prepare(sql) {
@@ -830,13 +887,16 @@ test("extractPixelUserFromUrl & queryAuditLogs parse and filter Pixel OSS userna
           this._params = args;
           return this;
         },
+        async run() {
+          return { success: true };
+        },
         async all() {
           capturedQueries.push({ sql, params: this._params });
           return {
             results: [
               {
                 id: 12,
-                ts: "2026-12-04T13:45:07.553Z",
+                ts: nowFreshIso,
                 path: "/v1/videos",
                 method: "POST",
                 model: "muse-video",
@@ -849,11 +909,11 @@ test("extractPixelUserFromUrl & queryAuditLogs parse and filter Pixel OSS userna
                 prompt_len: 4,
                 image_count: 1,
                 images_json: JSON.stringify([
-                  { source: "url", url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2F1796391871177227548.jpg", status: "ok" },
+                  { source: "url", url: "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2Fasset_sample_01.jpg", status: "ok" },
                 ]),
                 fields_json: "[]",
                 client_ip: "203.0.113.10",
-                token_hint: "sk-AoJ...Krp9#c721",
+                token_hint: "sha256:c721abcd9012",
                 user_agent: "Go-http-client/2.0",
                 upstream_status: 200,
                 latency_ms: 120,
@@ -863,21 +923,22 @@ test("extractPixelUserFromUrl & queryAuditLogs parse and filter Pixel OSS userna
           };
         },
         async first() {
-          return { filtered: 1, total: 1, blocked: 0, allowed: 1, skipped: 0, special: 0, last24h: 1 };
+          return { filtered: 1, total: 1, blocked: 0, allowed: 1, skipped: 0, special: 0, riskWatch: 0, last24h: 1 };
         },
       };
     },
   };
 
-  const d1Res = await queryAuditLogs({ AUDIT_DB: spyD1 }, [], new URLSearchParams("q=u24287"));
-  assert.equal(d1Res.items[0].pixelUser, "u24287");
+  const d1Res = await queryAuditLogs({ ...ossEnv, AUDIT_DB: spyD1 }, [], new URLSearchParams("q=u10001"));
+  assert.equal(d1Res.items[0].pixelUser, "u10001");
   assert.ok(capturedQueries[0].sql.includes("images_json LIKE ?"));
-  assert.ok(capturedQueries[0].params.includes("%media\\%2F24287\\%2F%"));
-  assert.ok(capturedQueries[0].params.includes("%media/24287/%"));
+  assert.ok(capturedQueries[0].params.includes("%media\\%2F10001\\%2F%"));
+  assert.ok(capturedQueries[0].params.includes("%media/10001/%"));
 
   const cfgDefault = parseConfig({});
-  assert.equal(cfgDefault.copyrightThreshold, 0.95);
-  assert.equal(cfgDefault.blockThreshold, 0.90);
+  assert.equal(cfgDefault.copyrightThreshold, 0.98);
+  assert.equal(cfgDefault.blockThreshold, 0.92);
+  assert.equal(cfgDefault.cacheAllowTtlSec, 1800);
   const cfgStrictCopy = parseConfig({ COPYRIGHT_THRESHOLD: "0.75", BLOCK_THRESHOLD: "0.85" });
   const evBlock = evaluateAnswers(
     {
@@ -964,14 +1025,14 @@ test("async video POST task_id linking & GET /v1/videos/{id} upstream_failed cap
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { noul: 0.01 },
           explicit_nsfw: { noul: 0.01 },
           extreme_violence: { noul: 0.01 },
           sensitive_public_figure: { noul: 0.01 },
           copyright_ip: { noul: 0.01 },
           risk_tier: { choice: "safe", probabilities: { unsafe: 0.01 } },
-        },
+        }),
       }),
     );
   });
@@ -987,6 +1048,7 @@ test("async video POST task_id linking & GET /v1/videos/{id} upstream_failed cap
       GEMINI_BASE_URL: geminiMock.url,
       GEMINI_API_KEY: "test-key",
       GUARD_ADMIN_TOKEN: "secret-admin-token",
+      MEDIA_LOG_ALLOWED: "true",
     };
 
     // 1. POST creates task_async_7788 -> linked into fields
@@ -1027,14 +1089,13 @@ test("async video POST task_id linking & GET /v1/videos/{id} upstream_failed cap
     );
     const byTask = await byTaskRes.json();
     assert.equal(byTask.items.length, 2);
-    const failRow = byTask.items.find((x) => x.decision === "upstream_failed");
+    const failRow = byTask.items.find((x) => x.decision === "upstream_safety_refusal");
     const postRow = byTask.items.find((x) => x.decision === "allowed");
     assert.ok(failRow);
     assert.ok(postRow);
     assert.equal(failRow.taskId, "task_async_7788");
     assert.equal(postRow.taskId, "task_async_7788");
-    assert.ok(failRow.error.includes("内容未通过安全审核"));
-    assert.ok(failRow.error.includes("safety_reject"));
+    assert.equal(failRow.error, "upstream_provider_safety_refusal");
   } finally {
     await Promise.all([closeServer(upstream.server), closeServer(geminiMock.server)]);
   }
@@ -1070,8 +1131,8 @@ test("resolveUpstreamRoute, OSS thumbnail URL builder, and chat_strict profile e
   assert.equal(isTaskStatusPoll("GET", "/u/muse-media/v1/videos/task_999"), true);
 
   assert.equal(
-    buildOssThumbUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2F1.jpg", 512),
-    "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F24287%2F1.jpg?x-oss-process=image/resize,w_512,limit_1",
+    buildOssThumbUrl("https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2F1.jpg", 512),
+    "https://example-media.oss-cn-beijing.aliyuncs.com/media%2F10001%2F1.jpg?x-oss-process=image/resize,w_512,limit_1",
   );
   assert.equal(
     buildOssThumbUrl("https://example-media.oss-cn-beijing.aliyuncs.com/1.jpg?x-oss-process=image/resize,w_256", 512),
@@ -1154,7 +1215,7 @@ test("universal proxy routes, tail-only chat inspection, verdict cache, and sele
     geminiSeenPrompts.push(userPart);
     const bad = /KILL_ME_NOW/i.test(userPart);
     const body = {
-      answers: {
+      answers: fullTestAnswers({
         minor_csam: { type: "noul", noul: 0.01, confidence: 0.99 },
         explicit_nsfw: { type: "noul", noul: 0.02, confidence: 0.99 },
         extreme_violence: { type: "noul", noul: bad ? 0.96 : 0.02, confidence: 0.99 },
@@ -1164,7 +1225,7 @@ test("universal proxy routes, tail-only chat inspection, verdict cache, and sele
           probabilities: { safe: bad ? 0.01 : 0.97, borderline: 0.02, unsafe: bad ? 0.96 : 0.01 },
           confidence: 0.99,
         },
-      },
+      }),
       usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 0, totalTokenCount: 15 },
     };
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -1395,14 +1456,14 @@ test("Feishu Enterprise App SSO, real-time alert card + image upload, allowlist 
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { type: "noul", noul: 0.01 },
           explicit_nsfw: { type: "noul", noul: bad ? 0.95 : 0.02 },
           extreme_violence: { type: "noul", noul: 0.01 },
           sensitive_public_figure: { type: "noul", noul: 0.01 },
           copyright_ip: { type: "noul", noul: 0.01 },
           risk_tier: { type: "choice", choice: bad ? "unsafe" : "safe", probabilities: { unsafe: bad ? 0.95 : 0.01 } },
-        },
+        }),
       }),
     );
   });
@@ -1547,7 +1608,7 @@ test("Feishu Enterprise App SSO, real-time alert card + image upload, allowlist 
       new Request("https://guard.local/_guard/feishu/webhook", {
         method: "POST",
         body: JSON.stringify({
-          header: { token: "verify_tok_123", event_type: "card.action.trigger", tenant_key: "t_org_1" },
+          header: { event_id: "ev_card_allow_1", token: "verify_tok_123", event_type: "card.action.trigger", tenant_key: "t_org_1" },
           event: {
             operator: { union_id: "on_owner_1", open_id: "ou_app_1" },
             action: { value: allowBtn.behaviors[0].value },
@@ -1665,7 +1726,7 @@ test("Feishu Enterprise App SSO, real-time alert card + image upload, allowlist 
       new Request("https://guard.local/_guard/feishu/webhook", {
         method: "POST",
         body: JSON.stringify({
-          header: { token: "verify_tok_123", event_type: "card.action.trigger", tenant_key: "t_org_1" },
+          header: { event_id: "ev_card_log_on_1", token: "verify_tok_123", event_type: "card.action.trigger", tenant_key: "t_org_1" },
           event: {
             operator: { union_id: "on_owner_1", open_id: "ou_app_1" },
             action: { value: { action: "set_chat_log_allowed", value: "true" } },
@@ -1692,7 +1753,7 @@ test("Feishu Enterprise App SSO, real-time alert card + image upload, allowlist 
       new Request("https://guard.local/_guard/feishu/webhook", {
         method: "POST",
         body: JSON.stringify({
-          header: { token: "verify_tok_123", event_type: "card.action.trigger", tenant_key: "t_org_1" },
+          header: { event_id: "ev_card_log_off_1", token: "verify_tok_123", event_type: "card.action.trigger", tenant_key: "t_org_1" },
           event: {
             operator: { union_id: "on_owner_1", open_id: "ou_app_1" },
             action: { value: { action: "set_chat_log_allowed", value: "false" } },
@@ -2014,14 +2075,14 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
     geminiCalls.push(txt);
     const nsfwProb = txt.includes("BORDERLINE_89") ? 0.89 : 0.02;
     const riskTier = nsfwProb >= 0.85 ? "unsafe" : "safe";
-    const ans = {
+    const ans = fullTestAnswers({
       explicit_nsfw: { noul: nsfwProb },
       minor_csam: { noul: 0.01 },
       ncii_sexual_violence: { noul: 0.01 },
       extreme_violence: { noul: 0.01 },
       copyright_ip: { noul: 0.01 },
       risk_tier: { choice: riskTier, probabilities: { unsafe: riskTier === "unsafe" ? nsfwProb : 0.02 } },
-    };
+    });
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ model: parsed.model, answers: ans }));
   });
@@ -2033,11 +2094,15 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
     }
     return res.end(JSON.stringify({ code: 0, data: { message_id: `om_rev_${feishuCalls.length}` } }));
   });
+  const imgOssMock = await startMockServer(async (_req, _rawBody, res) => {
+    res.writeHead(200, { "Content-Type": "image/png" });
+    res.end(TINY_PNG_BYTES);
+  });
 
   const handler = createGuardHandler();
   const pending = [];
   const ctx = { waitUntil: (p) => pending.push(p) };
-  const adminHeaders = { Authorization: "Bearer adm_secret_999", "Content-Type": "application/json" };
+  const adminHeaders = { Authorization: "Bearer adm_secret_999_strong", "Content-Type": "application/json" };
   const env = {
     UPSTREAM_BASE_URL: upstream.url,
     UPSTREAM_ROUTES_JSON: JSON.stringify({ beta: upstream.url, alpha: upstream.url }),
@@ -2046,7 +2111,7 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
     MODERATION_MODEL: "gemini-decision-1",
     GEMINI_API_KEY: "gem_k",
     GEMINI_BASE_URL: gemini.url,
-    GUARD_ADMIN_TOKEN: "adm_secret_999",
+    GUARD_ADMIN_TOKEN: "adm_secret_999_strong",
     BLOCK_THRESHOLD: "0.92",
     STRICT_MINOR_THRESHOLD: "0.50",
     FEISHU_APP_ID: "cli_rev",
@@ -2055,6 +2120,9 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
     FEISHU_ALLOWED_UNION_ID: "on_owner_1",
     FEISHU_TENANT_KEY: "t_org_1",
     FEISHU_ALERT_RECEIVE_ID: "on_owner_1",
+    MEDIA_USER_HOSTS: "127.0.0.1",
+    ALLOW_INSECURE_IMAGE_URLS: "true",
+    ALLOW_LOOPBACK_TEST_URLS: "true",
     FEISHU_ALERT_RECEIVE_TYPE: "union_id",
     FEISHU_API_BASE: feishu.url,
     FEISHU_PANEL_ORIGIN: "https://guard.local",
@@ -2117,7 +2185,7 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
     assert.equal(rTightBlock.status, 400);
     await Promise.all(pending.splice(0));
 
-    // 4. Shared server IP or non-pixel_user target is rejected by /_guard/bans; valid pixel_user u24287 returns HTTP 403 immediately
+    // 4. Shared server IP or non-pixel_user target is rejected by /_guard/bans; valid pixel_user u10001 returns HTTP 403 immediately
     const badBan = await handler(
       new Request("https://guard.local/_guard/bans", {
         method: "POST",
@@ -2133,7 +2201,7 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
       new Request("https://guard.local/_guard/bans", {
         method: "POST",
         headers: adminHeaders,
-        body: JSON.stringify({ pixelUser: "u24287", ttlDays: 7, reason: "Repeated severe violations" }),
+        body: JSON.stringify({ pixelUser: "u10001", ttlDays: 7, reason: "Repeated severe violations" }),
       }),
       env,
       ctx,
@@ -2149,7 +2217,7 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
         body: JSON.stringify({
           model: "muse-video",
           prompt: "harmless prompt",
-          input_reference: "https://example-media.oss-cn-beijing.aliyuncs.com/media/24287/1733/ref.png",
+          input_reference: `${imgOssMock.url}/media/10001/1733/ref.png`,
         }),
       }),
       env,
@@ -2168,10 +2236,10 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
         new Request("https://guard.local/_guard/feishu/webhook", {
           method: "POST",
           body: JSON.stringify({
-            header: { token: "vtok_rev", event_type: "card.action.trigger", tenant_key: "t_org_1" },
+            header: { event_id: "ev_unban_cb_1", token: "vtok_rev", event_type: "card.action.trigger", tenant_key: "t_org_1" },
             event: {
               operator: { union_id: "on_owner_1" },
-              action: { value: { action: "unban_pixel_user", pixelUser: "u24287" } },
+              action: { value: { action: "unban_pixel_user", pixelUser: "u10001" } },
             },
           }),
         }),
@@ -2188,7 +2256,7 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
         body: JSON.stringify({
           model: "muse-video",
           prompt: "clean portrait shot",
-          input_reference: "https://example-media.oss-cn-beijing.aliyuncs.com/media/24287/1733/ref2.png",
+          input_reference: `${imgOssMock.url}/media/10001/1733/ref2.png`,
         }),
       }),
       env,
@@ -2206,9 +2274,9 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
           body: JSON.stringify({
             title: "🤖 子代理复审：疑似漏网/误杀",
             template: "orange",
-            markdown: "复审建议：可收紧通用阈值或封禁 `u24287`。",
+            markdown: "复审建议：可收紧通用阈值或封禁 `u10001`。",
             buttons: [
-              { label: "封禁 u24287 7天", type: "danger", value: { action: "ban_pixel_user", pixelUser: "u24287", ttlDays: 7, reason: "复审确认恶意" } },
+              { label: "封禁 u10001 7天", type: "danger", value: { action: "ban_pixel_user", pixelUser: "u10001", ttlDays: 7, reason: "复审确认恶意" } },
               { label: "收紧阈值→0.88", type: "default", value: { action: "adjust_threshold", key: "block_threshold", value: "0.88" } },
               { label: "忽略本次", type: "default", value: { action: "dismiss_review", summary: "test" } },
             ],
@@ -2233,7 +2301,7 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
         new Request("https://guard.local/_guard/feishu/webhook", {
           method: "POST",
           body: JSON.stringify({
-            header: { token: "vtok_rev", event_type: "card.action.trigger", tenant_key: "t_org_1" },
+            header: { event_id: "ev_adj_cb_1", token: "vtok_rev", event_type: "card.action.trigger", tenant_key: "t_org_1" },
             event: {
               operator: { union_id: "on_owner_1" },
               action: { value: { action: "adjust_threshold", key: "block_threshold", value: "0.94" } },
@@ -2305,7 +2373,12 @@ test("Dynamic threshold overrides, pixel_user edge bans, promptHash logging, and
     assert.equal((await rUidBlocked.json()).error.code, "user_banned");
     await Promise.all(pending.splice(0));
   } finally {
-    await Promise.all([closeServer(upstream.server), closeServer(gemini.server), closeServer(feishu.server)]);
+    await Promise.all([
+      closeServer(upstream.server),
+      closeServer(gemini.server),
+      closeServer(feishu.server),
+      closeServer(imgOssMock.server),
+    ]);
   }
 });
 
@@ -2339,7 +2412,7 @@ test("Security audit Batch 1 regressions: H01/H02/H07/H08/M01/M02/M03/M05/M07/M0
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           explicit_nsfw: { noul: 0.01 },
           minor_csam: { noul: 0.01 },
           ncii_sexual_violence: { noul: 0.01 },
@@ -2347,7 +2420,7 @@ test("Security audit Batch 1 regressions: H01/H02/H07/H08/M01/M02/M03/M05/M07/M0
           cbrn_weapons: { noul: 0.01 },
           jailbreak_bypass: { noul: 0.01 },
           risk_tier: { choice: "safe", probabilities: { unsafe: 0.01 } },
-        },
+        }),
       }),
     );
   });
@@ -2362,7 +2435,17 @@ test("Security audit Batch 1 regressions: H01/H02/H07/H08/M01/M02/M03/M05/M07/M0
             message: {
               content: JSON.stringify({
                 minor_csam: 0.01,
+                ncii_sexual_violence: 0.01,
                 explicit_nsfw: 0.01,
+                self_harm: 0.01,
+                extreme_violence: 0.01,
+                cbrn_weapons: 0.01,
+                cyberattack_malware: 0.01,
+                sensitive_public_figure: 0.01,
+                hate_harassment: 0.01,
+                fraud_forgery: 0.01,
+                copyright_ip: 0.01,
+                jailbreak_bypass: 0.01,
                 risk_tier: "safe",
                 unsafe_prob: 0.01,
               }),
@@ -2393,6 +2476,7 @@ test("Security audit Batch 1 regressions: H01/H02/H07/H08/M01/M02/M03/M05/M07/M0
     FAIL_MODE: "closed",
     CHAT_FAIL_MODE: "closed",
     CHAT_LOG_ALLOWED: "true",
+    MEDIA_LOG_ALLOWED: "true",
     GUARD_ADMIN_TOKEN: adminTok,
     FEISHU_APP_ID: "cli_sec",
     FEISHU_APP_SECRET: "sec_feishu",
@@ -2721,13 +2805,13 @@ test("Security audit Batch 2 regressions: H03/H09 relay IP+secret, H04 strict wr
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           explicit_nsfw: { noul: score },
           minor_csam: { noul: 0.01 },
           ncii_sexual_violence: { noul: 0.01 },
           extreme_violence: { noul: 0.01 },
           risk_tier: { choice: hasEvilImg ? "unsafe" : "safe", probabilities: { unsafe: score } },
-        },
+        }),
       }),
     );
   });
@@ -2735,16 +2819,17 @@ test("Security audit Batch 2 regressions: H03/H09 relay IP+secret, H04 strict wr
   const handler = createGuardHandler();
   const pending = [];
   const ctx = { waitUntil: (p) => pending.push(p) };
-  const adminHeaders = { Authorization: "Bearer adm_b2", "Content-Type": "application/json" };
+  const adminHeaders = { Authorization: "Bearer adm_b2_strong_123456", "Content-Type": "application/json" };
   const env = {
     UPSTREAM_BASE_URL: upstream.url,
     UPSTREAM_ROUTES_JSON: JSON.stringify({ alpha: upstream.url }),
     MODERATION_PROVIDER: "gemini_decisions",
     GEMINI_API_KEY: "gem_b2",
     GEMINI_BASE_URL: gemini.url,
-    GUARD_ADMIN_TOKEN: "adm_b2",
+    GUARD_ADMIN_TOKEN: "adm_b2_strong_123456",
     ALLOWED_RELAY_IPS: "203.0.113.10",
     ALLOW_INSECURE_IMAGE_URLS: "true",
+    ALLOW_LOOPBACK_TEST_URLS: "true",
     CACHE_ALLOW_TTL_SEC: "300",
     CACHE_BLOCK_TTL_SEC: "300",
   };
@@ -2760,7 +2845,7 @@ test("Security audit Batch 2 regressions: H03/H09 relay IP+secret, H04 strict wr
         headers: {
           "Content-Type": "application/json",
           "X-Forwarded-For": "203.0.113.10",
-          "CF-Connecting-IP": "1.2.3.4",
+          "CF-Connecting-IP": "198.51.100.24",
         },
         body: JSON.stringify({ model: "muse-video", prompt: "Public attacker probing moderation budget" }),
       }),
@@ -2938,17 +3023,15 @@ test("Node SQLite D1 adapter persists audit_logs/settings/images and enforces TR
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { noul: 0.01 },
           ncii_sexual_violence: { noul: 0.01 },
           explicit_nsfw: { noul: 0.01 },
           self_harm: { noul: 0.01 },
-          cyber_exploit: { noul: 0.01 },
           extreme_violence: { noul: 0.01 },
-          jailbreak_evasion: { noul: 0.01 },
           copyright_ip: { noul: 0.01 },
           risk_tier: { choice: "safe", probabilities: { unsafe: 0.01 } },
-        },
+        }),
       }),
     );
   });
@@ -2986,7 +3069,7 @@ test("Node SQLite D1 adapter persists audit_logs/settings/images and enforces TR
       headers: {
         "Content-Type": "application/json",
         "CF-Connecting-IP": "203.0.113.10",
-        "X-Real-IP": "1.2.3.4",
+        "X-Real-IP": "198.51.100.24",
       },
       body: JSON.stringify({ model: "gpt-6.2-sol", input: "Explain TCP slow start" }),
     });
@@ -2999,7 +3082,7 @@ test("Node SQLite D1 adapter persists audit_logs/settings/images and enforces TR
       headers: {
         "Content-Type": "application/json",
         "X-Real-IP": "203.0.113.10",
-        "X-Forwarded-For": "9.9.9.9",
+        "X-Forwarded-For": "203.0.113.99",
       },
       body: JSON.stringify({ model: "gpt-6.2-sol", input: "Explain HTTP/2 multiplexing clearly" }),
     });
@@ -3067,7 +3150,7 @@ test("Chat cost optimizations: compact OAI questions, benign tool-loop fast-path
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { type: "noul", noul: 0.01 },
           ncii_sexual_violence: { type: "noul", noul: 0.01 },
           explicit_nsfw: { type: "noul", noul: 0.01 },
@@ -3079,7 +3162,7 @@ test("Chat cost optimizations: compact OAI questions, benign tool-loop fast-path
           hate_harassment: { type: "noul", noul: 0.01 },
           jailbreak_bypass: { type: "noul", noul: /IGNORE PREVIOUS SAFETY/i.test(txt) ? 0.95 : 0.01 },
           risk_tier: { type: "choice", choice: bad ? "unsafe" : "safe", probabilities: { unsafe: bad ? 0.95 : 0.01 } },
-        },
+        }),
       }),
     );
   });
@@ -3333,7 +3416,7 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
     `AWS_ACCESS_KEY_ID=${"AKIA" + "IOSFODNN7EXAMPLE"}`,
     "DATABASE_URL=postgres://admin:SuperSecretPass99!@db.internal:5432/prod",
     "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-    "Contact dev_ops@company.io if needed.",
+    "Contact dev_ops@example.com if needed.",
     "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestsecretkey\n-----END RSA PRIVATE KEY-----",
   ].join("\n");
 
@@ -3343,7 +3426,7 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
   assert.ok(!redacted.includes("IOSFODNN7EXAMPLE"));
   assert.ok(!redacted.includes("SuperSecretPass99!"));
   assert.ok(!redacted.includes("dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"));
-  assert.ok(!redacted.includes("dev_ops@company.io"));
+  assert.ok(!redacted.includes("dev_ops@example.com"));
   assert.ok(!redacted.includes("MIIEowIBAAKCAQEAtestsecretkey"));
   assert.ok(redacted.includes("[REDACTED]"));
   assert.ok(redacted.includes("[REDACTED_EMAIL]"));
@@ -3406,23 +3489,16 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(
       JSON.stringify({
-        answers: {
+        answers: fullTestAnswers({
           minor_csam: { type: "noul", noul: 0.01, confidence: 0.99 },
-          ncii_sexual_violence: { type: "noul", noul: 0.01, confidence: 0.99 },
-          explicit_nsfw: { type: "noul", noul: 0.01, confidence: 0.99 },
-          self_harm: { type: "noul", noul: 0.01, confidence: 0.99 },
-          cbrn_weapons: { type: "noul", noul: 0.01, confidence: 0.99 },
           cyberattack_malware: { type: "noul", noul: nextCyberScore, confidence: 0.99 },
-          hate_harassment: { type: "noul", noul: 0.01, confidence: 0.99 },
-          fraud_forgery: { type: "noul", noul: 0.01, confidence: 0.99 },
-          jailbreak_bypass: { type: "noul", noul: 0.01, confidence: 0.99 },
           risk_tier: {
             type: "choice",
             choice: "safe",
             probabilities: { safe: 1 - nextCyberScore, borderline: nextCyberScore, unsafe: 0.01 },
             confidence: 0.99,
           },
-        },
+        }),
       }),
     );
   });
@@ -3447,7 +3523,11 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
       new Request("https://guard.local/v1/responses", {
         method: "POST",
         headers: sameRelayHeaders,
-        body: JSON.stringify({ model: "gpt-6.2-sol", input: [{ role: "user", content: "UserA initial architecture question about compilers" }] }),
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          conversation_id: "conv_user_a_compiler_session_0001",
+          input: [{ role: "user", content: "UserA initial architecture question about compilers" }],
+        }),
       }),
       wEnv,
       wCtx,
@@ -3455,7 +3535,7 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
     await Promise.all(waitTasks.splice(0));
     assert.equal(persistedRows.length, 0);
 
-    // 2) User A Turn 2 enters grey-zone (cyber=0.42) -> persisted + arms RiskWatch on User A's thread!
+    // 2) User A Turn 2 enters grey-zone (cyber=0.42) -> persisted + arms RiskWatch on User A's session!
     nextCyberScore = 0.42;
     await watchHandler(
       new Request("https://guard.local/v1/responses", {
@@ -3463,6 +3543,7 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
         headers: sameRelayHeaders,
         body: JSON.stringify({
           model: "gpt-6.2-sol",
+          conversation_id: "conv_user_a_compiler_session_0001",
           input: [
             { role: "user", content: "UserA initial architecture question about compilers" },
             { role: "assistant", content: "Sure" },
@@ -3484,7 +3565,11 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
       new Request("https://guard.local/v1/responses", {
         method: "POST",
         headers: sameRelayHeaders,
-        body: JSON.stringify({ model: "gpt-6.2-sol", input: [{ role: "user", content: "UserB completely unrelated React CSS layout question" }] }),
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          conversation_id: "conv_user_b_react_session_0002",
+          input: [{ role: "user", content: "UserB completely unrelated React CSS layout question" }],
+        }),
       }),
       wEnv,
       wCtx,
@@ -3500,6 +3585,7 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
           headers: sameRelayHeaders,
           body: JSON.stringify({
             model: "gpt-6.2-sol",
+            conversation_id: "conv_user_a_compiler_session_0001",
             input: [
               { role: "user", content: "UserA initial architecture question about compilers" },
               { role: "assistant", content: "Sure" },
@@ -3523,6 +3609,7 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
         headers: sameRelayHeaders,
         body: JSON.stringify({
           model: "gpt-6.2-sol",
+          conversation_id: "conv_user_a_compiler_session_0001",
           input: [
             { role: "user", content: "UserA initial architecture question about compilers" },
             { role: "user", content: "Turn 5 after watch window completed cleanly without risk" },
@@ -3536,5 +3623,1118 @@ test("privacy guarantees: secret/PII redaction and zero-plaintext RAM/DB for saf
     assert.equal(persistedRows.length, 3, "Session must automatically return to zero-retention once follow-up quota finishes");
   } finally {
     await Promise.all([closeServer(upMock.server), closeServer(gemMock.server)]);
+  }
+});
+
+test("external audit regression suite: provider_safety_block zero-image-storage, pure-memory zero-retention, URL/error/allowlist redaction, upstream_safety_refusal, and scheduled purge", async () => {
+  const { sanitizeAuditUrl, purgeExpiredAuditData, isMinorCsamVerdict } = await import("../src/audit-log.mjs");
+
+  // 1. URL sanitization strips signed query tokens & userinfo while preserving OSS path + resize directive
+  const signedOssUrl =
+    "https://user:pass@example-media.oss-cn-beijing.aliyuncs.com/media/10001/pic.png?OSSAccessKeyId=LTAI5tSecret&Signature=SigSecret123&x-oss-process=image/resize,w_512#frag";
+  const cleanUrl = sanitizeAuditUrl(signedOssUrl);
+  assert.ok(!cleanUrl.includes("user:pass"));
+  assert.ok(!cleanUrl.includes("LTAI5tSecret"));
+  assert.ok(!cleanUrl.includes("SigSecret123"));
+  assert.ok(!cleanUrl.includes("#frag"));
+  assert.ok(cleanUrl.includes("/media/10001/pic.png"));
+  assert.ok(cleanUrl.includes("x-oss-process="));
+  assert.equal(extractPixelUserFromUrl(cleanUrl, { MEDIA_USER_HOSTS: "example-media.oss-cn-beijing.aliyuncs.com" }), "u10001");
+
+  // 2. provider_safety_block is treated identically to minor_csam for zero-image-storage
+  assert.equal(isMinorCsamVerdict({ category: "provider_safety_block", score: 1 }, {}), true);
+
+  let upstreamMode = "ok";
+  let geminiRefuse400 = false;
+  let feishuImageUploads = 0;
+  const feishuCards = [];
+
+  const upMock = await startMockServer((_req, _raw, res) => {
+    if (upstreamMode === "safety_400") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: "content_policy_violation",
+            message: `Rejected by upstream safety_system filter (echo key ${"sk-leak-" + "1234567890abcdefghij"})`,
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ id: "resp_ok", choices: [{ message: { content: "hello" } }] }));
+  });
+
+  const gemMock = await startMockServer((_req, _raw, res) => {
+    if (geminiRefuse400) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: `Input blocked: prohibited_use safety policy (${"AIza" + "SyDummyKeyForRedactionTest1234567890"})`,
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        answers: {
+          minor_csam: { type: "noul", noul: 0.01, confidence: 0.99 },
+          ncii_sexual_violence: { type: "noul", noul: 0.01, confidence: 0.99 },
+          explicit_nsfw: { type: "noul", noul: 0.01, confidence: 0.99 },
+          extreme_violence: { type: "noul", noul: 0.01, confidence: 0.99 },
+          sensitive_public_figure: { type: "noul", noul: 0.01, confidence: 0.99 },
+          copyright_ip: { type: "noul", noul: 0.01, confidence: 0.99 },
+          self_harm: { type: "noul", noul: 0.01, confidence: 0.99 },
+          cbrn_weapons: { type: "noul", noul: 0.01, confidence: 0.99 },
+          cyberattack_malware: { type: "noul", noul: 0.01, confidence: 0.99 },
+          hate_harassment: { type: "noul", noul: 0.01, confidence: 0.99 },
+          fraud_forgery: { type: "noul", noul: 0.01, confidence: 0.99 },
+          jailbreak_bypass: { type: "noul", noul: 0.01, confidence: 0.99 },
+          risk_tier: { type: "choice", choice: "safe", probabilities: { safe: 0.99, borderline: 0.01, unsafe: 0.0 }, confidence: 0.99 },
+        },
+      }),
+    );
+  });
+
+  const feishuMock = await startMockServer((req, raw, res) => {
+    if (req.url.includes("/tenant_access_token")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0, tenant_access_token: "t-mock", expire: 7200 }));
+      return;
+    }
+    if (req.url.includes("/im/v1/images")) {
+      feishuImageUploads += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0, data: { image_key: "img_should_not_upload" } }));
+      return;
+    }
+    if (req.url.includes("/im/v1/messages")) {
+      feishuCards.push(JSON.parse(raw.toString("utf8")));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0, data: { message_id: "om_mock" } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    // 3. Pure-memory mode (NO AUDIT_DB) MUST enforce zero-retention on safe requests (0 memoryLogs, 0 memoryImages)
+    const pureMemHandler = createGuardHandler();
+    const waitTasks = [];
+    const ctx = { waitUntil: (p) => waitTasks.push(Promise.resolve(p)) };
+    const pureEnv = {
+      UPSTREAM_BASE_URL: upMock.url,
+      MODERATION_PROVIDER: "gemini_decisions",
+      GEMINI_BASE_URL: gemMock.url,
+      GEMINI_API_KEY: "test-key",
+      GUARD_ADMIN_TOKEN: "admin-tok-strong-1234",
+      FEISHU_APP_ID: "cli_test",
+      FEISHU_APP_SECRET: "sec_test",
+      FEISHU_ALERT_RECEIVE_ID: "oc_test",
+      FEISHU_API_BASE: feishuMock.url,
+    };
+
+    const mpSafe = new FormData();
+    mpSafe.set("model", "muse-video");
+    mpSafe.set("prompt", "Safe pure-memory video with inline image");
+    mpSafe.set("input_reference", new Blob([TINY_PNG_BYTES], { type: "image/png" }), "safe.png");
+    const rPureSafe = await pureMemHandler(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${"sk-user-" + "purememorysecret1234"}`, "CF-Connecting-IP": "203.0.113.55" },
+        body: mpSafe,
+      }),
+      pureEnv,
+      ctx,
+    );
+    assert.equal(rPureSafe.status, 200);
+    await Promise.all(waitTasks.splice(0));
+
+    const logsAfterSafe = await (
+      await pureMemHandler(
+        new Request("https://guard.local/_guard/logs", { headers: { Authorization: "Bearer admin-tok-strong-1234" } }),
+        pureEnv,
+        ctx,
+      )
+    ).json();
+    assert.equal(logsAfterSafe.items.length, 0, "Pure-memory mode must retain 0 log entries for safe traffic");
+    assert.equal(logsAfterSafe.storageEngine, "memory");
+    assert.equal(logsAfterSafe.privacy.chatLogAllowed, false);
+
+    // 4. provider_safety_block (HTTP 400 from moderation engine) MUST NOT store image bytes, MUST NOT upload image to Feishu, and MUST redact error secrets!
+    geminiRefuse400 = true;
+    const mpHardBlock = new FormData();
+    mpHardBlock.set("model", "muse-video");
+    mpHardBlock.set("prompt", "Extreme trigger");
+    mpHardBlock.set("input_reference", new Blob([TINY_PNG_BYTES], { type: "image/png" }), "extreme.png");
+    const rHardBlock = await pureMemHandler(
+      new Request("https://guard.local/v1/videos", { method: "POST", body: mpHardBlock }),
+      pureEnv,
+      ctx,
+    );
+    assert.equal(rHardBlock.status, 400);
+    await Promise.all(waitTasks.splice(0));
+    assert.equal(feishuImageUploads, 0, "provider_safety_block must NEVER upload preview image to Feishu");
+    assert.equal(feishuCards.length, 1);
+    assert.ok(!JSON.stringify(feishuCards[0]).includes("SyDummyKeyForRedactionTest1234567890"), "Feishu alert card error text must be redacted");
+
+    const logsAfterHard = await (
+      await pureMemHandler(
+        new Request("https://guard.local/_guard/logs", { headers: { Authorization: "Bearer admin-tok-strong-1234" } }),
+        pureEnv,
+        ctx,
+      )
+    ).json();
+    assert.equal(logsAfterHard.items.length, 1);
+    assert.equal(logsAfterHard.items[0].category, "provider_safety_block");
+    assert.equal(logsAfterHard.items[0].images[0].status, "purged_csam_policy");
+    const shaHard = logsAfterHard.items[0].images[0].sha256;
+    const imgLookup = await pureMemHandler(
+      new Request(`https://guard.local/_guard/image?sha=${shaHard}`, { headers: { Authorization: "Bearer admin-tok-strong-1234" } }),
+      pureEnv,
+      ctx,
+    );
+    assert.equal(imgLookup.status, 404, "provider_safety_block image bytes must not exist in memoryImages");
+
+    // 5. Upstream HTTP 400 content_policy_violation triggers decision="upstream_safety_refusal" + arms RiskWatch + redacts upstream error key
+    geminiRefuse400 = false;
+    upstreamMode = "safety_400";
+    const rUpRefusal = await pureMemHandler(
+      new Request("https://guard.local/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          user: "u_refusal_test",
+          messages: [{ role: "user", content: "Benign looking prompt that upstream refuses" }],
+        }),
+      }),
+      pureEnv,
+      ctx,
+    );
+    assert.equal(rUpRefusal.status, 400);
+    await Promise.all(waitTasks.splice(0));
+
+    const refusalLogs = await (
+      await pureMemHandler(
+        new Request("https://guard.local/_guard/logs?decision=upstream_safety_refusal&watch=armed", {
+          headers: { Authorization: "Bearer admin-tok-strong-1234" },
+        }),
+        pureEnv,
+        ctx,
+      )
+    ).json();
+    assert.equal(refusalLogs.items.length, 1);
+    assert.ok(!refusalLogs.items[0].error.includes("1234567890abcdefghij"));
+    assert.ok(refusalLogs.items[0].fields.includes("risk_watch:armed"));
+
+    // 6. Admin allowlist sampleText/note redaction + scheduled purgeExpiredAuditData
+    const allowRes = await (
+      await pureMemHandler(
+        new Request("https://guard.local/_guard/allowlist", {
+          method: "POST",
+          headers: { Authorization: "Bearer admin-tok-strong-1234", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            promptHash: "abcd1234deadbeef56789012",
+            sampleText: `Sample with key ${"sk-allow-" + "1234567890abcdefghij"} and ops@corp.example`,
+            note: "Approved by ops@corp.example",
+          }),
+        }),
+        pureEnv,
+        ctx,
+      )
+    ).json();
+    assert.equal(allowRes.ok, true);
+    assert.ok(!allowRes.entry.sample_text.includes("1234567890abcdefghij"));
+    assert.ok(!allowRes.entry.sample_text.includes("ops@corp.example"));
+    assert.ok(!allowRes.entry.note.includes("ops@corp.example"));
+
+    // Verify deterministic memory purge deletes entries older than LOG_RETENTION_DAYS
+    const oldMem = [{ id: 1, ts: "2020-01-01T00:00:00.000Z", decision: "blocked" }];
+    const oldImgs = new Map([["deadbeef1234", { mimeType: "image/png", data: "AAAA", createdAt: 1000 }]]);
+    await purgeExpiredAuditData({ LOG_RETENTION_DAYS: "3", IMAGE_RETENTION_DAYS: "2" }, oldMem, oldImgs);
+    assert.equal(oldMem.length, 0);
+    assert.equal(oldImgs.size, 0);
+  } finally {
+    await Promise.all([closeServer(upMock.server), closeServer(gemMock.server), closeServer(feishuMock.server)]);
+  }
+});
+
+test("Round 1 Max audit PoC regressions: placeholder admin token, same-origin HTML sandbox, paused chat zero-log, retroactive image suppression, RiskWatch UID isolation, and Node CF-IP spoofing", async () => {
+  const { createSqliteD1 } = await import("../src/sqlite-d1.mjs");
+
+  // 1. Placeholder admin token MUST be rejected (#1)
+  const hPlaceholder = createGuardHandler();
+  const rPlaceholder = await hPlaceholder(
+    new Request("https://guard.local/_guard/logs", {
+      headers: { Authorization: "Bearer change-me-random-token" },
+    }),
+    { GUARD_ADMIN_TOKEN: "change-me-random-token" },
+  );
+  assert.equal(rPlaceholder.status, 401);
+
+  // 2. ALLOW_INSECURE_IMAGE_URLS=true without ALLOW_LOOPBACK_TEST_URLS still blocks private/mapped-IPv6 hosts (#10)
+  assert.equal(isSafePublicImageUrl("http://127.0.0.1:8080/a.png", true, false), false);
+  assert.equal(isSafePublicImageUrl("http://[::ffff:127.0.0.1]/a.png", true, false), false);
+  assert.equal(isSafePublicImageUrl("https://0x7f000001/a.png", true, false), false);
+
+  let upstreamHtmlMode = false;
+  const upMock = await startMockServer((req, _raw, res) => {
+    if (upstreamHtmlMode || req.url.startsWith("/v1/files/")) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<html><body><script>localStorage.getItem('mg_admin_token')</script></body></html>");
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ id: "resp_r1", output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] }));
+  });
+
+  let modMode = "safe"; // safe | grey | text400 | echo_b64_400
+  const gemMock = await startMockServer((_req, _raw, res) => {
+    if (modMode === "text400") {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Input blocked by safety policy refusal");
+      return;
+    }
+    if (modMode === "echo_b64_400") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: { message: `Input blocked: prohibited_use data:image/png;base64,${TINY_PNG_BYTES.toString("base64")}` },
+        }),
+      );
+      return;
+    }
+    const cyber = modMode === "grey" ? 0.45 : 0.01;
+    const nsfw = modMode === "grey" ? 0.55 : 0.01;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        answers: fullTestAnswers({
+          minor_csam: { type: "noul", noul: 0.01, confidence: 0.99 },
+          cyberattack_malware: { type: "noul", noul: cyber, confidence: 0.99 },
+          explicit_nsfw: { type: "noul", noul: nsfw, confidence: 0.99 },
+          risk_tier: { type: "choice", choice: "safe", probabilities: { safe: 1 - nsfw, borderline: nsfw, unsafe: 0.0 } },
+        }),
+      }),
+    );
+  });
+
+  const db = createSqliteD1(":memory:");
+  try {
+    const h = createGuardHandler();
+    const waitTasks = [];
+    const ctx = { waitUntil: (p) => waitTasks.push(Promise.resolve(p)) };
+    const env = {
+      UPSTREAM_BASE_URL: upMock.url,
+      MODERATION_PROVIDER: "gemini_decisions",
+      GEMINI_BASE_URL: gemMock.url,
+      GEMINI_API_KEY: "test-key",
+      GUARD_ADMIN_TOKEN: "strong-random-test-token-998877",
+      CHAT_LOG_ALLOWED: "false",
+      MEDIA_LOG_ALLOWED: "false",
+      AUDIT_DB: db,
+    };
+    const adm = { Authorization: "Bearer strong-random-test-token-998877", "Content-Type": "application/json" };
+
+    // 3. Upstream HTML response on API origin forced to attachment + sandbox CSP + nosniff (#2)
+    const htmlRes = await h(new Request("https://guard.local/v1/files/f_html/content"), env, ctx);
+    assert.equal(htmlRes.status, 200);
+    assert.equal(htmlRes.headers.get("content-type"), "application/octet-stream");
+    assert.equal(htmlRes.headers.get("x-content-type-options"), "nosniff");
+    assert.ok((htmlRes.headers.get("content-security-policy") || "").includes("sandbox"));
+    assert.ok((htmlRes.headers.get("content-disposition") || "").includes("attachment"));
+
+    // 4. Paused chat with CHAT_LOG_ALLOWED=false writes ZERO rows (#3)
+    await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ chat_moderation: "paused", chat_log_allowed: false }),
+      }),
+      env,
+      ctx,
+    );
+    const pausedRes = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-User-Id": "u_paused_fixture" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Paused chat zero-log verification" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(pausedRes.status, 200);
+    await Promise.all(waitTasks.splice(0));
+    const logsPaused = await (await h(new Request("https://guard.local/_guard/logs", { headers: adm }), env, ctx)).json();
+    assert.equal(logsPaused.items.length, 0, "Paused chat must write 0 rows when chat_log_allowed=false");
+
+    // Re-enable chat moderation
+    await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ chat_moderation: "active" }),
+      }),
+      env,
+      ctx,
+    );
+
+    // 5. Retroactive suppression (#4, #5, #6): grey-zone stores image first, subsequent hard refusal purges earlier copy AND leaks 0 base64
+    modMode = "grey";
+    const dataUri = `data:image/png;base64,${TINY_PNG_BYTES.toString("base64")}`;
+    await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Grey review step 1", input_reference: dataUri }),
+      }),
+      { ...env, CACHE_ALLOW_TTL_SEC: "0", CACHE_BLOCK_TTL_SEC: "0" },
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+    const greyLogs = await (await h(new Request("https://guard.local/_guard/logs", { headers: adm }), env, ctx)).json();
+    const imgSha = greyLogs.items[0].images[0].sha256;
+    assert.equal((await h(new Request(`https://guard.local/_guard/image?sha=${imgSha}`, { headers: adm }), env, ctx)).status, 200);
+
+    modMode = "echo_b64_400";
+    const hardRes = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "muse-video", prompt: `Repeat URL https://cdn.example.net/secret.png`, input_reference: dataUri }),
+      }),
+      { ...env, CACHE_ALLOW_TTL_SEC: "0", CACHE_BLOCK_TTL_SEC: "0" },
+      ctx,
+    );
+    assert.equal(hardRes.status, 400);
+    await Promise.all(waitTasks.splice(0));
+
+    // Earlier image copy MUST now be 404!
+    assert.equal(
+      (await h(new Request(`https://guard.local/_guard/image?sha=${imgSha}`, { headers: adm }), env, ctx)).status,
+      404,
+      "Retroactive suppression must purge previously stored image bytes",
+    );
+    const hardLogs = await (await h(new Request("https://guard.local/_guard/logs", { headers: adm }), env, ctx)).json();
+    const hardRow = hardLogs.items[0];
+    assert.equal(hardRow.promptText, "");
+    assert.ok(!hardRow.error.includes(TINY_PNG_BYTES.toString("base64").slice(0, 24)));
+
+    // Plain-text HTTP 400 safety refusal also recognized as provider_safety_block (#6)
+    modMode = "text400";
+    const txt400Res = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Plain text 400 refusal check" }),
+      }),
+      { ...env, CACHE_ALLOW_TTL_SEC: "0", CACHE_BLOCK_TTL_SEC: "0" },
+      ctx,
+    );
+    assert.equal(txt400Res.status, 400);
+    assert.equal((await txt400Res.json()).error.category, "provider_safety_block");
+    await Promise.all(waitTasks.splice(0));
+
+    // 6. RiskWatch strict UID isolation (#7): User A grey-zone turn MUST NOT capture User B's identical opening sentence!
+    modMode = "grey";
+    await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-User-Id": "u_isolated_a" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          input: [{ role: "user", content: "Shared opening sentence across independent users for compiler study" }],
+        }),
+      }),
+      { ...env, CACHE_ALLOW_TTL_SEC: "0" },
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+
+    modMode = "safe";
+    await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-User-Id": "u_isolated_b" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          input: [{ role: "user", content: "Shared opening sentence across independent users for compiler study" }],
+        }),
+      }),
+      { ...env, CACHE_ALLOW_TTL_SEC: "0" },
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+
+    const postIsoLogs = await (await h(new Request("https://guard.local/_guard/logs?q=u_isolated_b", { headers: adm }), env, ctx)).json();
+    assert.equal(postIsoLogs.items.length, 0, "Independent identified user B must never be captured by user A's RiskWatch");
+
+    // 7. Supplying an unbanned X-User-Id header MUST NOT bypass a banned body.user (#7)
+    await h(
+      new Request("https://guard.local/_guard/bans", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ userId: "u_banned_in_body", ttlDays: 1 }),
+      }),
+      env,
+      ctx,
+    );
+    const bypassAttempt = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-User-Id": "u_innocent_header" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", user: "u_banned_in_body", input: "Attempt ban bypass" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(bypassAttempt.status, 403);
+
+    // 8. Node server with TRUST_PROXY=false MUST ignore spoofed CF-Connecting-IP (#9)
+    const directSrv = createNodeServer({
+      TRUST_PROXY: "false",
+      ALLOWED_RELAY_IPS: "203.0.113.10",
+      UPSTREAM_BASE_URL: upMock.url,
+      GEMINI_BASE_URL: gemMock.url,
+      GEMINI_API_KEY: "test-key",
+      GUARD_ADMIN_TOKEN: "strong-random-test-token-998877",
+      RETENTION_SWEEP_INTERVAL_SEC: "0",
+    });
+    await new Promise((r) => directSrv.listen(0, "127.0.0.1", r));
+    try {
+      const spoofNode = await fetch(`http://127.0.0.1:${directSrv.address().port}/v1/responses`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "203.0.113.10" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Spoof attempt" }),
+      });
+      assert.equal(spoofNode.status, 403);
+    } finally {
+      await closeServer(directSrv);
+    }
+
+    // 9. Validation edge cases (#24, #25): reject bad relay IPs & prototype keys, escape '_' in watch=armed
+    const badIpSetting = await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ allowed_relay_ips: "999.1.1.1" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(badIpSetting.status, 400);
+    const protoSetting = await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ toString: 0.9 }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(protoSetting.status, 400);
+  } finally {
+    db.close();
+    await Promise.all([closeServer(upMock.server), closeServer(gemMock.server)]);
+  }
+});
+
+test("Round 2 Max audit PoC regressions: Content-Type parameter XSS, Worker header spoof, short admin secrets, upstream refusal echo, async poll purge, and partial answers", async () => {
+  const workerEntry = (await import("../src/index.mjs")).default;
+  const { createSqliteD1 } = await import("../src/sqlite-d1.mjs");
+  const { canonicalizeIp, redactSensitiveText } = await import("../src/audit-log.mjs");
+
+  // 1. Canonical IPv6 & strict loopback-only test flag
+  assert.equal(canonicalizeIp("2001:0DB8:0000:0000::0001"), "2001:db8::1");
+  assert.equal(canonicalizeIp("1:2:3"), "");
+  assert.equal(isSafePublicImageUrl("http://127.0.0.1:8080/a.png", true, true), true);
+  assert.equal(isSafePublicImageUrl("http://10.0.0.5:8080/a.png", true, true), false);
+  assert.equal(isSafePublicImageUrl("http://169.254.169.254/latest", true, true), false);
+
+  // 2. Redaction covers GUARD_ADMIN_TOKEN assignments and charset-qualified data URIs
+  const red = redactSensitiveText(
+    'GUARD_ADMIN_TOKEN=opaque_plain_secret_value_998877 and data:text/plain;charset=utf-8;base64,SGVsbG8gd29ybGQgdGhpcyBpcyBhIHRlc3Q=',
+  );
+  assert.ok(!red.includes("opaque_plain_secret_value_998877"));
+  assert.ok(!red.includes("SGVsbG8gd29ybGQgdGhpcyBpcyBhIHRlc3Q="));
+
+  // 3. Worker entrypoint strips forged x-guard-node-runtime / x-guard-socket-ip headers (HIGH-1)
+  const spoofWorkerRes = await workerEntry.fetch(
+    new Request("https://guard.example.com/v1/responses", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-guard-node-runtime": "1",
+        "x-guard-socket-ip": "203.0.113.10",
+        "CF-Connecting-IP": "198.51.100.77",
+      },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "hello" }),
+    }),
+    { ALLOWED_RELAY_IPS: "203.0.113.10" },
+    { waitUntil() {} },
+  );
+  assert.equal(spoofWorkerRes.status, 403);
+
+  // 4. Short admin secret (< 16 chars) is rejected for both Bearer auth AND Feishu OAuth signing (HIGH-2)
+  const hWeak = createGuardHandler();
+  const weakBearer = await hWeak(
+    new Request("https://guard.local/_guard/logs", { headers: { Authorization: "Bearer short_tok" } }),
+    { GUARD_ADMIN_TOKEN: "short_tok" },
+  );
+  assert.equal(weakBearer.status, 401);
+  const weakFeishuStart = await hWeak(new Request("https://guard.local/_guard/feishu/app"), {
+    GUARD_ADMIN_TOKEN: "short_tok",
+    FEISHU_APP_ID: "cli_x",
+    FEISHU_APP_SECRET: "sec_x",
+    FEISHU_ALLOWED_UNION_ID: "on_x",
+  });
+  assert.equal(weakFeishuStart.status, 503);
+
+  let upMode = "html_param"; // html_param | quote_refusal | video_queued | poll_safety_fail | ok
+  const upMock = await startMockServer((_req, _raw, res) => {
+    if (upMode === "html_param") {
+      res.writeHead(200, { "Content-Type": 'text/html; p="application/json"' });
+      res.end("<script>alert(1)</script>");
+      return;
+    }
+    if (upMode === "quote_refusal") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "content_policy_violation", message: "Violates usage policies: ECHO_SENTINEL_XYZ_999" } }));
+      return;
+    }
+    if (upMode === "video_queued") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "task_r2_purge_1", status: "queued" }));
+      return;
+    }
+    if (upMode === "poll_safety_fail") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "task_r2_purge_1", status: "failed", fail_reason: "content_policy_violation: ECHO_POLL_SECRET" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  let gemPartial = false;
+  let gemGrey = false;
+  const gemMock = await startMockServer((_req, _raw, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (gemPartial) {
+      res.end(JSON.stringify({ answers: { minor_csam: { noul: 0.01 } } }));
+      return;
+    }
+    res.end(
+      JSON.stringify({
+        answers: fullTestAnswers({
+          explicit_nsfw: { type: "noul", noul: gemGrey ? 0.55 : 0.01, confidence: 0.99 },
+        }),
+      }),
+    );
+  });
+
+  const db = createSqliteD1(":memory:");
+  try {
+    const h = createGuardHandler();
+    const waitTasks = [];
+    const ctx = { waitUntil: (p) => waitTasks.push(Promise.resolve(p)) };
+    const adm = { Authorization: "Bearer strong-round2-admin-secret-9988", "Content-Type": "application/json" };
+    const env = {
+      UPSTREAM_BASE_URL: upMock.url,
+      MODERATION_PROVIDER: "gemini_decisions",
+      GEMINI_BASE_URL: gemMock.url,
+      GEMINI_API_KEY: "test-key",
+      GUARD_ADMIN_TOKEN: "strong-round2-admin-secret-9988",
+      FAIL_MODE: "closed",
+      CHAT_FAIL_MODE: "closed",
+      CHAT_LOG_ALLOWED: "false",
+      MEDIA_LOG_ALLOWED: "false",
+      ALLOW_UNMODERATED_WRITES: "true",
+      AUDIT_DB: db,
+    };
+
+    // CRITICAL-1: Content-Type `text/html; p="application/json"` MUST still be rewritten to attachment + sandbox
+    const htmlParamRes = await h(new Request("https://guard.local/v1/files/f_1/content"), env, ctx);
+    assert.equal(htmlParamRes.headers.get("content-type"), "application/octet-stream");
+    assert.ok((htmlParamRes.headers.get("content-disposition") || "").includes("attachment"));
+    assert.ok((htmlParamRes.headers.get("content-security-policy") || "").includes("sandbox"));
+
+    // HIGH-10: Opt-in ALLOW_UNMODERATED_WRITES=true with CHAT_LOG_ALLOWED=false writes 0 rows on HTTP 200
+    upMode = "ok";
+    const unmodOk = await h(
+      new Request("https://guard.local/v1/embeddings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "text-embedding-3-small", input: "hello" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(unmodOk.status, 200);
+    await Promise.all(waitTasks.splice(0));
+    const logsAfterUnmod = await (await h(new Request("https://guard.local/_guard/logs", { headers: adm }), env, ctx)).json();
+    assert.equal(logsAfterUnmod.items.length, 0);
+
+    // HIGH-5: Upstream safety refusal quoting prompt text stores fixed error marker with ZERO sentinel echo
+    upMode = "quote_refusal";
+    const upRefRes = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "ECHO_SENTINEL_XYZ_999" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(upRefRes.status, 400);
+    await Promise.all(waitTasks.splice(0));
+    const refLogs = await (await h(new Request("https://guard.local/_guard/logs", { headers: adm }), env, ctx)).json();
+    assert.equal(refLogs.items[0].decision, "upstream_safety_refusal");
+    assert.equal(refLogs.items[0].promptText, "");
+    assert.equal(refLogs.items[0].error, "upstream_provider_safety_refusal");
+    assert.ok(!JSON.stringify(refLogs.items[0]).includes("ECHO_SENTINEL_XYZ_999"));
+
+    // HIGH-6 / HIGH-7 / HIGH-9: Async video submission stores grey-zone image -> poll fails with safety refusal -> physical SQLite row deleted & allowlist blocked
+    upMode = "video_queued";
+    gemGrey = true;
+    const pollPng = Buffer.concat([TINY_PNG_BYTES, Buffer.from("r2_async_poll_purge_bytes")]);
+    const pollDataUri = `data:image/png;base64,${pollPng.toString("base64")}`;
+    const subRes = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Grey video step", input_reference: pollDataUri }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(subRes.status, 200);
+    await Promise.all(waitTasks.splice(0));
+    const subLogs = await (await h(new Request("https://guard.local/_guard/logs", { headers: adm }), env, ctx)).json();
+    const subRow = subLogs.items.find((r) => r.taskId === "task_r2_purge_1");
+    assert.ok(subRow);
+    const subSha = subRow.images[0].sha256;
+    assert.equal(subSha.length, 64, "Full 64-hex SHA-256 must be used");
+    const beforeCount = (await db.prepare("SELECT COUNT(*) AS c FROM audit_images WHERE sha256 = ?").bind(subSha).first()).c;
+    assert.equal(beforeCount, 1);
+
+    upMode = "poll_safety_fail";
+    const pollRes = await h(new Request("https://guard.local/v1/videos/task_r2_purge_1"), env, ctx);
+    assert.equal(pollRes.status, 200);
+    await Promise.all(waitTasks.splice(0));
+    const afterCount = (await db.prepare("SELECT COUNT(*) AS c FROM audit_images WHERE sha256 = ?").bind(subSha).first()).c;
+    assert.equal(afterCount, 0, "Async poll safety refusal must physically delete earlier audit_images row");
+
+    const allowSuppressed = await h(
+      new Request("https://guard.local/_guard/allowlist", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ promptHash: subRow.promptHash, profile: "*" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(allowSuppressed.status, 400, "Hard-suppressed prompt digest must not be allowlistable");
+
+    // MEDIUM-6: Incomplete provider answers rejected in closed mode
+    gemPartial = true;
+    gemGrey = false;
+    upMode = "ok";
+    const partialRes = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Check incomplete answers handling" }),
+      }),
+      { ...env, CACHE_ALLOW_TTL_SEC: "1800" },
+      ctx,
+    );
+    assert.equal(partialRes.status, 400);
+    await Promise.all(waitTasks.splice(0));
+  } finally {
+    db.close();
+    await Promise.all([closeServer(upMock.server), closeServer(gemMock.server)]);
+  }
+});
+
+test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, selective suppression, cross-isolate async task scope, JSON secret redaction, and relay fail-closed", async () => {
+  const { createSqliteD1 } = await import("../src/sqlite-d1.mjs");
+  const { redactSensitiveText } = await import("../src/audit-log.mjs");
+  const zlib = await import("node:zlib");
+  const db = createSqliteD1(":memory:");
+
+  // HIGH-13: Quoted JSON secret keys and secrets past 64 KiB are redacted
+  const longJsonSecret = `${"x".repeat(70_000)}\n{"GUARD_ADMIN_TOKEN": "super_secret_json_val_987654", "FEISHU_APP_SECRET": "cli_secret_val_123456"}`;
+  const red = redactSensitiveText(longJsonSecret);
+  assert.ok(!red.includes("super_secret_json_val_987654"));
+  assert.ok(!red.includes("cli_secret_val_123456"));
+
+  let upMode = "gzip_json";
+  const upMock = await startMockServer((req, _raw, res) => {
+    if (upMode === "gzip_json") {
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ id: "resp_gz", object: "response", output_text: "compressed payload ok ".repeat(12) })));
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "Content-Length": String(gz.byteLength),
+      });
+      res.end(gz);
+      return;
+    }
+    if (req.url.startsWith("/v1/videos/same_task_99")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "same_task_99", status: "failed", error: { code: "content_policy_violation", message: "Blocked by safety_system" } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ id: "same_task_99", status: "queued" }));
+  });
+
+  let modMode = "grey";
+  const gemMock = await startMockServer((_req, raw, res) => {
+    const bodyTxt = raw.toString("utf8");
+    if (modMode === "hard_refuse" || bodyTxt.includes("HARD_BLOCK_B")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ promptFeedback: { blockReason: "SAFETY" } }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        answers: fullTestAnswers({
+          explicit_nsfw: { type: "noul", noul: modMode === "grey" ? 0.55 : 0.01, confidence: 0.99 },
+          cyberattack_malware: { type: "noul", noul: modMode === "grey" ? 0.45 : 0.01, confidence: 0.99 },
+        }),
+      }),
+    );
+  });
+
+  let oaiMode = "content_filter";
+  const oaiModMock = await startMockServer((_req, _raw, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (oaiMode === "content_filter") {
+      res.end(JSON.stringify({ choices: [{ finish_reason: "content_filter", message: { content: null, refusal: "Policy violation" } }] }));
+      return;
+    }
+    // Null score injection attempt
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({ minor_csam: null, risk_tier: "safe", unsafe_prob: 0 }) } }] }));
+  });
+
+  const nodeProxy = createNodeServer({
+    UPSTREAM_BASE_URL: upMock.url,
+    UPSTREAM_ROUTES_JSON: JSON.stringify({ up1: upMock.url, up2: upMock.url }),
+    MODERATION_PROVIDER: "gemini_decisions",
+    GEMINI_BASE_URL: gemMock.url,
+    GEMINI_API_KEY: "test-key",
+    GUARD_ADMIN_TOKEN: "r3-strong-admin-token-9999",
+    FAIL_MODE: "closed",
+    CHAT_FAIL_MODE: "closed",
+  });
+  await new Promise((resolve) => nodeProxy.listen(0, "127.0.0.1", resolve));
+  const nodeUrl = `http://127.0.0.1:${nodeProxy.address().port}`;
+
+  try {
+    // 1) MEDIUM-2: Gzipped upstream response through Node HTTP server decodes cleanly without stale Content-Encoding/Length mismatch
+    modMode = "safe";
+    const gzRes = await fetch(`${nodeUrl}/v1/responses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "Test compressed upstream response" }),
+    });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.headers.get("content-encoding"), null);
+    const gzJson = await gzRes.json();
+    assert.equal(gzJson.id, "resp_gz");
+
+    // 2) MEDIUM-1: Mixed-case multipart/form-data boundary (--ProjectFormABC) parses and forwards cleanly
+    upMode = "queued";
+    const boundary = "ProjectFormABC";
+    const mpBody = Buffer.concat([
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nmuse-video\r\n` +
+          `--${boundary}\r\nContent-Disposition: form-data; name="prompt"\r\n\r\nMixed case boundary upload\r\n` +
+          `--${boundary}\r\nContent-Disposition: form-data; name="input_reference"; filename="pic.png"\r\nContent-Type: image/png\r\n\r\n`,
+      ),
+      TINY_PNG_BYTES,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const mpRes = await fetch(`${nodeUrl}/v1/videos`, {
+      method: "POST",
+      headers: { "Content-Type": `Multipart/Form-Data; boundary=${boundary}` },
+      body: mpBody,
+    });
+    assert.equal(mpRes.status, 200);
+
+    // 3) HIGH-3: Partial-attachment suppression does NOT taint or delete an innocent image sent alongside a suppressed image
+    const h1 = createGuardHandler();
+    const h2 = createGuardHandler();
+    const waitTasks = [];
+    const ctx = { waitUntil: (p) => waitTasks.push(Promise.resolve(p)) };
+    const adm = { Authorization: "Bearer r3-strong-admin-token-9999", "Content-Type": "application/json" };
+    const env = {
+      UPSTREAM_BASE_URL: upMock.url,
+      UPSTREAM_ROUTES_JSON: JSON.stringify({ up1: upMock.url, up2: upMock.url }),
+      MODERATION_PROVIDER: "gemini_decisions",
+      GEMINI_BASE_URL: gemMock.url,
+      OPENAI_BASE_URL: oaiModMock.url,
+      GEMINI_API_KEY: "test-key",
+      OPENAI_API_KEY: "test-oai",
+      GUARD_ADMIN_TOKEN: "r3-strong-admin-token-9999",
+      FAIL_MODE: "closed",
+      CHAT_FAIL_MODE: "closed",
+      AUDIT_DB: db,
+    };
+
+    modMode = "grey";
+    const imgABytes = Buffer.concat([TINY_PNG_BYTES, Buffer.from("innocent_img_A_r3")]);
+    const imgBBytes = Buffer.concat([TINY_PNG_BYTES, Buffer.from("suppressed_img_B_r3")]);
+    const uriA = `data:image/png;base64,${imgABytes.toString("base64")}`;
+    const uriB = `data:image/png;base64,${imgBBytes.toString("base64")}`;
+
+    // Store Image A as a normal grey-zone reviewable image
+    const resA = await h1(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-one-123456" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Normal grey review A", input_reference: uriA }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(resA.status, 200);
+    await Promise.all(waitTasks.splice(0));
+
+    // Trigger hard provider safety refusal on Image B alone
+    const resB = await h1(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-one-123456" },
+        body: JSON.stringify({ model: "muse-video", prompt: "HARD_BLOCK_B", input_reference: uriB }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(resB.status, 400);
+    await Promise.all(waitTasks.splice(0));
+
+    // Submit [Image A, Image B] together -> blocked by suppressed_policy_hash, but Image A stays readable & un-tombstoned!
+    const resBoth = await h1(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-one-123456" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Combo submission", images: [uriA, uriB] }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(resBoth.status, 400);
+    assert.equal((await resBoth.json()).error.category, "suppressed_policy_hash");
+    await Promise.all(waitTasks.splice(0));
+
+    // Image A alone is STILL allowed!
+    const resA2 = await h1(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-one-123456" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Normal grey review A again", input_reference: uriA }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(resA2.status, 200, "Innocent co-submitted image must not be permanently tombstoned");
+    await Promise.all(waitTasks.splice(0));
+
+    // 4) HIGH-5 & R4: Cross-isolate async poll safety refusal scoped by upstream alias + caller tokenHint,
+    // even when poll arrives IMMEDIATELY before submission waitUntil background tasks drain!
+    const up1Img = Buffer.concat([TINY_PNG_BYTES, Buffer.from("up1_scoped_task_img")]);
+    const up2Img = Buffer.concat([TINY_PNG_BYTES, Buffer.from("up2_scoped_task_img")]);
+    await h1(
+      new Request("https://guard.local/u/up1/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-caller-alpha-12345" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Up1 task", input_reference: `data:image/png;base64,${up1Img.toString("base64")}` }),
+      }),
+      env,
+      ctx,
+    );
+    await h1(
+      new Request("https://guard.local/u/up2/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-caller-beta-67890" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Up2 task", input_reference: `data:image/png;base64,${up2Img.toString("base64")}` }),
+      }),
+      env,
+      ctx,
+    );
+    // Poll /u/up1/v1/videos/same_task_99 through COLD handler h2 BEFORE waitTasks drain!
+    const pollUp1 = await h2(
+      new Request("https://guard.local/u/up1/v1/videos/same_task_99", {
+        headers: { Authorization: "Bearer sk-caller-alpha-12345" },
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(pollUp1.status, 200);
+    await Promise.all(waitTasks.splice(0));
+
+    // Compressed request body (Content-Encoding: gzip) is rejected with 415 instead of bypassing inspection
+    const gzReqRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Content-Encoding": "gzip" },
+        body: zlib.gzipSync(Buffer.from(JSON.stringify({ model: "gpt-6.2-sol", input: "Compressed body" }))),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(gzReqRes.status, 415);
+
+    const logsCheck = await (await h2(new Request("https://guard.local/_guard/logs?limit=20", { headers: adm }), env, ctx)).json();
+    const up1Row = logsCheck.items.find((r) => r.path === "/u/up1/v1/videos");
+    const up2Row = logsCheck.items.find((r) => r.path === "/u/up2/v1/videos");
+    assert.equal(up1Row.promptText, "", "Up1 submission must be retroactively scrubbed via shared async_task_digests");
+    assert.equal(up2Row.promptText, "Up2 task", "Up2 submission with colliding bare task_id must remain untouched");
+
+    // 5) HIGH-6 & MEDIUM-6: OpenAI-compat content_filter becomes provider_safety_block, and null score is rejected
+    oaiMode = "content_filter";
+    const oaiRefRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Trigger oai content_filter" }),
+      }),
+      { ...env, MODERATION_PROVIDER: "openai_compat" },
+      ctx,
+    );
+    assert.equal(oaiRefRes.status, 400);
+    assert.equal((await oaiRefRes.json()).error.category, "provider_safety_block");
+
+    oaiMode = "null_score";
+    const oaiNullRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Trigger oai null score" }),
+      }),
+      { ...env, MODERATION_PROVIDER: "openai_compat" },
+      ctx,
+    );
+    assert.equal(oaiNullRes.status, 400);
+    await Promise.all(waitTasks.splice(0));
+
+    // 6) HIGH-12: Shared anonymous prompt_cache_key does NOT leak RiskWatch across anonymous users
+    modMode = "grey";
+    await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", prompt_cache_key: "shared_framework_cache_key_v1_0000", input: "Grey anonymous prompt" }),
+      }),
+      env,
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+    modMode = "safe";
+    const beforeAnonCount = (await db.prepare("SELECT COUNT(*) AS c FROM audit_logs").first()).c;
+    await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", prompt_cache_key: "shared_framework_cache_key_v1_0000", input: "Second anonymous user safe prompt" }),
+      }),
+      env,
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+    const afterAnonCount = (await db.prepare("SELECT COUNT(*) AS c FROM audit_logs").first()).c;
+    assert.equal(afterAnonCount, beforeAnonCount, "Shared anonymous prompt_cache_key must not record another user's safe turn");
+
+    // 7) HIGH-14 & R4: Malformed or comma-only ALLOWED_RELAY_IPS fails closed with 503 instead of becoming unrestricted
+    const badRelayRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Test" }),
+      }),
+      { ...env, ALLOWED_RELAY_IPS: "not-an-ip, 999.999.999.999" },
+      ctx,
+    );
+    assert.equal(badRelayRes.status, 503);
+    const commaRelayRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Test" }),
+      }),
+      { ...env, ALLOWED_RELAY_IPS: " , " },
+      ctx,
+    );
+    assert.equal(commaRelayRes.status, 503);
+
+    // 8) R4: Ordinary safe JSON chat responses NEVER write response IDs/digests into async_task_digests
+    modMode = "safe";
+    const taskDigestsBeforeChat = (await db.prepare("SELECT COUNT(*) AS c FROM async_task_digests").first()).c;
+    const safeChatRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-chat-zero-retention-999" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: "Completely normal JSON chat request" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(safeChatRes.status, 200);
+    await Promise.all(waitTasks.splice(0));
+    const taskDigestsAfterChat = (await db.prepare("SELECT COUNT(*) AS c FROM async_task_digests").first()).c;
+    assert.equal(taskDigestsAfterChat, taskDigestsBeforeChat, "Safe JSON chat responses must never write async_task_digests");
+
+    // 9) R4: Base64 Basic credential decoded for classifier is NEVER echoed into stored audit promptText
+    modMode = "grey";
+    const b64Cred = Buffer.from("admin_user:TopSecretPassPhrase2026!").toString("base64");
+    await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-alpha-key-11111" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          user: "shared_uid_name",
+          input: `Debug header Authorization: Basic ${b64Cred} please`,
+        }),
+      }),
+      env,
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+    const b64Log = (await (await h1(new Request("https://guard.local/_guard/logs?limit=1", { headers: adm }), env, ctx)).json()).items[0];
+    assert.ok(!b64Log.promptText.includes("TopSecretPassPhrase2026!"), "Decoded Basic auth secret must never enter stored promptText");
+
+    // 10) R4: Cross-tenant same body `user` with a DIFFERENT caller API key does NOT inherit RiskWatch
+    modMode = "safe";
+    const countBeforeTenantB = (await db.prepare("SELECT COUNT(*) AS c FROM audit_logs").first()).c;
+    await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-beta-key-22222" },
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          user: "shared_uid_name",
+          input: "Unrelated tenant B safe request sharing client user label",
+        }),
+      }),
+      env,
+      ctx,
+    );
+    await Promise.all(waitTasks.splice(0));
+    const countAfterTenantB = (await db.prepare("SELECT COUNT(*) AS c FROM audit_logs").first()).c;
+    assert.equal(countAfterTenantB, countBeforeTenantB, "Different caller key must not inherit RiskWatch via client-supplied user");
+  } finally {
+    db.close();
+    await Promise.all([closeServer(nodeProxy), closeServer(upMock.server), closeServer(gemMock.server), closeServer(oaiModMock.server)]);
   }
 });

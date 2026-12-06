@@ -5,16 +5,30 @@
 
 import {
   buildAuditRecord,
+  canonicalizeIp,
+  deleteAsyncTaskDigests,
   detectSafeRasterMime,
+  extractAllRequestUserIds,
   extractClientIp,
   extractPixelUsers,
   extractRequestUserId,
+  findSuppressedMatches,
+  getAsyncTaskDigests,
+  isHardSuppressedAudit,
+  isMediaShaSuppressed,
   isMinorCsamVerdict,
+  isStrongAdminSecret,
   maskTokenHint,
+  purgeExpiredAuditData,
   queryAuditLogs,
   readAuditImage,
+  redactSensitiveText,
   renderAuditPanelHtml,
   resolveDecisionLabel,
+  resolveFixedSuppressedError,
+  saveAsyncTaskDigests,
+  shouldSuppressAuditMedia,
+  suppressMediaHashes,
   writeAuditImages,
   writeAuditLog,
 } from "./audit-log.mjs";
@@ -40,7 +54,15 @@ import {
   validateDynamicSettingUpdate,
   verifyFeishuSessionCookie,
 } from "./feishu.mjs";
-import { isChatProfile, parseConfig, runPreflightModeration } from "./moderation.mjs";
+import {
+  computeModerationDigest,
+  extractAuditInput,
+  isChatProfile,
+  parseConfig,
+  readBodyWithByteLimit,
+  resolvePolicyProfile,
+  runPreflightModeration,
+} from "./moderation.mjs";
 
 const DEFAULT_UPSTREAM_ROUTES = {
   openai: "https://api.openai.com",
@@ -81,13 +103,16 @@ const STRIP_UPSTREAM_REQUEST_HEADERS = new Set([
   "cookie",
   "x-guard-token",
   "x-guard-relay-key",
+  "x-guard-node-runtime",
+  "x-guard-socket-ip",
+  "x-guard-trusted-proxy",
   "cf-access-jwt-assertion",
   "cf-access-authenticated-user-email",
   "cf-access-client-id",
   "cf-access-client-secret",
 ]);
 
-const STRIP_UPSTREAM_RESPONSE_HEADERS = new Set(["set-cookie"]);
+const STRIP_UPSTREAM_RESPONSE_HEADERS = new Set(["set-cookie", "content-encoding", "content-length"]);
 
 export function getUpstreamRoutesMap(env = {}) {
   const routes = { ...DEFAULT_UPSTREAM_ROUTES };
@@ -187,26 +212,30 @@ export function isAllowedUpstreamWritePath(method, pathname) {
   return false;
 }
 
-/** Extract trusted caller IP for relay IP allowlisting (X-Real-IP behind trusted reverse proxy, CF-Connecting-IP on Cloudflare). */
-function extractTrustedRelayIp(headers, env = {}) {
-  if (!headers || typeof headers.get !== "function") return "";
-  if (String(env?.TRUST_PROXY || "").toLowerCase() === "true") {
-    const realIp = String(headers.get("x-real-ip") || "").trim();
-    if (realIp) return realIp;
-    return "";
+/** Extract trusted caller IP for relay IP allowlisting using adapter-verified origin metadata. */
+function extractTrustedRelayIp(headers, env = {}, adapterMeta = null) {
+  return extractClientIp(headers, env, adapterMeta);
+}
+
+function parseRelayBoundary(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "*") return { unrestricted: true, ips: [], malformed: false };
+  const rawTokens = s.split(",");
+  const ips = [];
+  for (const tok of rawTokens) {
+    const p = tok.trim();
+    if (!p) return { unrestricted: false, ips: [], malformed: true };
+    const canon = canonicalizeIp(p);
+    if (!canon) return { unrestricted: false, ips: [], malformed: true };
+    ips.push(canon);
   }
-  const cfIp = String(headers.get("cf-connecting-ip") || "").trim();
-  if (cfIp) return cfIp;
-  return "";
+  return ips.length > 0
+    ? { unrestricted: false, ips, malformed: false }
+    : { unrestricted: false, ips: [], malformed: true };
 }
 
 function parseAllowedRelayIps(raw) {
-  const s = String(raw || "").trim();
-  if (!s || s === "*") return [];
-  return s
-    .split(",")
-    .map((x) => x.trim())
-    .filter((x) => x && x !== "*");
+  return parseRelayBoundary(raw).ips;
 }
 
 /** Allow only genuine AI API prefixes so public CT-log scanners (/graphql, /api, /.env) are rejected at edge. */
@@ -255,7 +284,9 @@ export function checkRiskWatch(riskWatchMap, lookupKeys = []) {
     const entry = riskWatchMap.get(k);
     if (!entry) continue;
     if (entry.exp <= now || entry.followupsUsed >= entry.maxFollowups) {
-      for (const ek of entry.keys || [k]) riskWatchMap.delete(ek);
+      for (const ek of entry.keys || [k]) {
+        if (riskWatchMap.get(ek) === entry) riskWatchMap.delete(ek);
+      }
       continue;
     }
     return entry;
@@ -267,20 +298,32 @@ export function applyRiskWatchAfterVerdict(riskWatchMap, env, { decision, verdic
   if (!(riskWatchMap instanceof Map) || !verdict || typeof verdict !== "object") {
     return { persist: false, tag: "" };
   }
-  const ttlSec = Math.max(60, Number(env?.RISK_WATCH_TTL_SEC || DEFAULT_RISK_WATCH_TTL_SEC));
-  const maxFollowups = Math.max(1, Number(env?.RISK_WATCH_MAX_FOLLOWUPS || DEFAULT_RISK_WATCH_MAX_FOLLOWUPS));
+  const rawTtl = Number(env?.RISK_WATCH_TTL_SEC ?? DEFAULT_RISK_WATCH_TTL_SEC);
+  const rawQuota = Number(env?.RISK_WATCH_MAX_FOLLOWUPS ?? DEFAULT_RISK_WATCH_MAX_FOLLOWUPS);
+  const ttlSec = Math.max(60, Math.min(86400, Number.isFinite(rawTtl) ? rawTtl : DEFAULT_RISK_WATCH_TTL_SEC));
+  const maxFollowups = Math.max(1, Math.min(200, Number.isFinite(rawQuota) ? Math.floor(rawQuota) : DEFAULT_RISK_WATCH_MAX_FOLLOWUPS));
   if (String(env?.RISK_WATCH_ENABLED || "true").toLowerCase() === "false") {
     return { persist: false, tag: "" };
   }
 
-  const pixelUids = extractPixelUsers(verdict.imageMeta || []).map((u) => `uid:${u}`);
-  const baseArm = Array.isArray(verdict?.watchAnchors?.armKeys) ? verdict.watchAnchors.armKeys : [];
-  const baseLookup = Array.isArray(verdict?.watchAnchors?.lookupKeys) ? verdict.watchAnchors.lookupKeys : [];
-  const armKeys = Array.from(new Set([...baseArm, ...pixelUids])).filter(Boolean);
-  const lookupKeys = Array.from(new Set([...baseLookup, ...pixelUids])).filter(Boolean);
+  const armKeys = Array.from(new Set((Array.isArray(verdict?.watchAnchors?.armKeys) ? verdict.watchAnchors.armKeys : []).filter(Boolean)));
+  const lookupKeys = Array.from(
+    new Set((Array.isArray(verdict?.watchAnchors?.lookupKeys) ? verdict.watchAnchors.lookupKeys : []).filter(Boolean)),
+  );
 
   if (isRiskEscalationTrigger(decision, verdict, upstreamStatus)) {
-    if (armKeys.length > 0) {
+    if (armKeys.length === 0) {
+      return { persist: true, tag: "" };
+    }
+    if (!verdict.riskWatchArmed) {
+      for (const k of armKeys) {
+        const old = riskWatchMap.get(k);
+        if (old && Array.isArray(old.keys)) {
+          for (const ok of old.keys) {
+            if (riskWatchMap.get(ok) === old) riskWatchMap.delete(ok);
+          }
+        }
+      }
       const entry = {
         keys: armKeys,
         exp: Date.now() + ttlSec * 1000,
@@ -294,10 +337,18 @@ export function applyRiskWatchAfterVerdict(riskWatchMap, env, { decision, verdic
         riskWatchMap.set(k, entry);
       }
       while (riskWatchMap.size > RISK_WATCH_CAP) {
-        riskWatchMap.delete(riskWatchMap.keys().next().value);
+        const firstKey = riskWatchMap.keys().next().value;
+        const firstEntry = riskWatchMap.get(firstKey);
+        if (firstEntry && Array.isArray(firstEntry.keys)) {
+          for (const fk of firstEntry.keys) {
+            if (riskWatchMap.get(fk) === firstEntry) riskWatchMap.delete(fk);
+          }
+        } else {
+          riskWatchMap.delete(firstKey);
+        }
       }
+      verdict.riskWatchArmed = true;
     }
-    verdict.riskWatchArmed = true;
     const tag = "risk_watch:armed";
     if (Array.isArray(verdict.fields) && !verdict.fields.includes(tag)) {
       verdict.fields.push(tag);
@@ -305,11 +356,17 @@ export function applyRiskWatchAfterVerdict(riskWatchMap, env, { decision, verdic
     return { persist: true, tag };
   }
 
+  if (verdict.riskWatched) {
+    return { persist: true, tag: "" };
+  }
+
   const hit = checkRiskWatch(riskWatchMap, lookupKeys);
   if (hit) {
     hit.followupsUsed += 1;
     if (hit.followupsUsed >= hit.maxFollowups) {
-      for (const k of hit.keys || []) riskWatchMap.delete(k);
+      for (const k of hit.keys || []) {
+        if (riskWatchMap.get(k) === hit) riskWatchMap.delete(k);
+      }
     }
     verdict.riskWatched = true;
     const tag = `risk_watch:followup#${hit.followupsUsed}(${hit.category}:${hit.score.toFixed(2)})`;
@@ -348,6 +405,9 @@ function shouldInspectUpstreamBody(res) {
   return ct.includes("json");
 }
 
+const PLAIN_UPSTREAM_SAFETY_RE =
+  /content_policy_violation|safety_system|blocked\s+by\s+safety|violat(?:es|ed)\s+(?:our\s+)?usage\s+polic|prohibited[\s_]+use|prohibited_content|safety\s+refusal|未通过安全审核|内容违规/i;
+
 function parseUpstreamPayloadInfo(rawText, httpStatus) {
   const trimmed = String(rawText || "").trim();
   let data = null;
@@ -356,6 +416,7 @@ function parseUpstreamPayloadInfo(rawText, httpStatus) {
   } catch {
     data = null;
   }
+  const parsedJson = Boolean(data && typeof data === "object" && !Array.isArray(data));
   const status = String(data?.status || data?.state || data?.data?.status || "").trim().toLowerCase();
   const taskId = String(data?.id || data?.task_id || data?.data?.id || data?.data?.task_id || "")
     .trim()
@@ -374,8 +435,45 @@ function parseUpstreamPayloadInfo(rawText, httpStatus) {
   ]
     .map((x) => String(x || "").trim())
     .filter(Boolean);
+  const errCodes = [
+    data?.error?.code,
+    data?.error?.type,
+    data?.code,
+    data?.data?.error?.code,
+    data?.choices?.[0]?.finish_reason,
+  ]
+    .map((x) => String(x || "").trim().toLowerCase())
+    .filter(Boolean);
+  const hasValidationParam = Boolean(data?.error?.param);
+  const exactSafetyCodes = new Set([
+    "content_policy_violation",
+    "safety_system",
+    "moderation_blocked",
+    "safety_blocked",
+    "content_filter",
+    "policy_violation",
+    "prohibited_use",
+    "safety_reject",
+  ]);
+  const safetyCodeHit = errCodes.some((c) => exactSafetyCodes.has(c));
+  const oaiRefusalHit =
+    typeof data?.choices?.[0]?.message?.refusal === "string" && data.choices[0].message.refusal.trim().length > 0;
+  const responsesRefusalHit =
+    Array.isArray(data?.output) &&
+    data.output.some(
+      (it) =>
+        it?.type === "refusal" ||
+        (Array.isArray(it?.content) &&
+          it.content.some((c) => c?.type === "refusal" || (typeof c?.refusal === "string" && c.refusal.trim().length > 0))),
+    );
+  const anthropicRefusalHit = String(data?.stop_reason || "").trim().toLowerCase() === "refusal";
+  const geminiBlockHit = /^(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST|CSAM|SPII)$/i.test(
+    String(data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason || "").trim(),
+  );
+  const explicitSafetySignal = safetyCodeHit || oaiRefusalHit || responsesRefusalHit || anthropicRefusalHit || geminiBlockHit;
   const failed =
     httpStatus >= 400 ||
+    explicitSafetySignal ||
     status === "failed" ||
     status === "error" ||
     status === "cancelled" ||
@@ -383,32 +481,56 @@ function parseUpstreamPayloadInfo(rawText, httpStatus) {
     Boolean(data?.error) ||
     Boolean(data?.fail_reason) ||
     Boolean(data?.failure_reason);
+  const rawPrimaryMsg = msgCandidates[0] || "";
+  const summary = redactSensitiveText(rawPrimaryMsg).slice(0, 260);
+  const safetyMsgHit =
+    failed &&
+    !hasValidationParam &&
+    !errCodes.includes("invalid_request_error") &&
+    PLAIN_UPSTREAM_SAFETY_RE.test(rawPrimaryMsg);
+  const plainTextSafetyHit = Boolean(failed && !parsedJson && PLAIN_UPSTREAM_SAFETY_RE.test(trimmed));
+  const safetyRefusal = Boolean(failed && (explicitSafetySignal || safetyMsgHit || plainTextSafetyHit));
   let errorMsg = "";
   if (failed) {
-    const compactRaw = trimmed.replace(/\s+/g, " ").slice(0, 320);
-    const summary = msgCandidates[0] || "";
-    const prefix = status || `http_${httpStatus}`;
-    errorMsg = (
-      summary && compactRaw && !compactRaw.startsWith(summary)
-        ? `${prefix}: ${summary} | ${compactRaw}`
-        : `${prefix}: ${summary || compactRaw || "upstream error"}`
-    ).slice(0, 500);
+    if (safetyRefusal) {
+      errorMsg = "upstream_provider_safety_refusal";
+    } else if (!parsedJson) {
+      errorMsg = `http_${httpStatus}: upstream_non_json_error`;
+    } else {
+      const prefix = status || `http_${httpStatus}`;
+      const codeTag = errCodes[0] ? ` [${errCodes[0].slice(0, 48)}]` : "";
+      errorMsg = `${prefix}${codeTag}: ${summary || "upstream error"}`.slice(0, 400);
+    }
   }
-  const model = String(data?.model || data?.data?.model || "").trim().slice(0, 120);
-  return { failed, status, taskId, model, errorMsg };
+  const model = redactSensitiveText(String(data?.model || data?.data?.model || "").trim()).slice(0, 120);
+  return { failed, safetyRefusal, parsedJson, status, taskId, model, errorMsg };
 }
 
 async function inspectUpstreamResponse(resClone, httpStatus) {
   if (!resClone) return null;
+  const INSPECT_TIMEOUT_MS = 4000;
+  let timer = null;
   try {
     const MAX_SNIPPET_BYTES = 65536;
     if (resClone.body && typeof resClone.body.getReader === "function") {
       const reader = resClone.body.getReader();
       const chunks = [];
       let total = 0;
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), INSPECT_TIMEOUT_MS);
+        timer.unref?.();
+      });
       try {
         while (total < MAX_SNIPPET_BYTES) {
-          const { done, value } = await reader.read();
+          const step = await Promise.race([reader.read(), timeoutPromise]);
+          if (step?.timedOut) {
+            try {
+              const p = reader.cancel();
+              if (p && typeof p.catch === "function") p.catch(() => {});
+            } catch {}
+            break;
+          }
+          const { done, value } = step;
           if (done) break;
           if (!value || value.byteLength === 0) continue;
           const remaining = MAX_SNIPPET_BYTES - total;
@@ -416,12 +538,18 @@ async function inspectUpstreamResponse(resClone, httpStatus) {
           chunks.push(slice);
           total += slice.byteLength;
           if (total >= MAX_SNIPPET_BYTES) {
-            await reader.cancel().catch(() => {});
+            try {
+              const p = reader.cancel();
+              if (p && typeof p.catch === "function") p.catch(() => {});
+            } catch {}
             break;
           }
         }
       } finally {
-        reader.releaseLock?.();
+        if (timer) clearTimeout(timer);
+        try {
+          reader.releaseLock?.();
+        } catch {}
       }
       const merged = new Uint8Array(total);
       let off = 0;
@@ -436,6 +564,8 @@ async function inspectUpstreamResponse(resClone, httpStatus) {
     return parseUpstreamPayloadInfo(text, httpStatus);
   } catch {
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -488,12 +618,12 @@ function recordAudit(stats, verdict, pathname) {
   stats.byCategory[verdict.category] = (stats.byCategory[verdict.category] || 0) + 1;
   stats.recentBlocked.unshift({
     ts: new Date().toISOString(),
-    path: pathname,
-    model: verdict.model || "",
-    category: verdict.category,
+    path: redactSensitiveText(pathname).slice(0, 120),
+    model: redactSensitiveText(verdict.model || "").slice(0, 80),
+    category: String(verdict.category || "").slice(0, 48),
     score: Number((verdict.score || 0).toFixed(3)),
     hasImages: Boolean(verdict.hasImages),
-    provider: verdict.provider || "",
+    provider: redactSensitiveText(verdict.provider || "").slice(0, 48),
   });
   if (stats.recentBlocked.length > 25) stats.recentBlocked.length = 25;
 }
@@ -502,13 +632,15 @@ async function sendWebhookAlert(env, verdict, pathname) {
   const url = String(env.ALERT_WEBHOOK_URL || "").trim();
   if (!url) return;
   try {
+    const safeModel = redactSensitiveText(verdict.model || "-").slice(0, 80);
+    const safePath = redactSensitiveText(pathname).slice(0, 120);
     await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         msg_type: "text",
         content: {
-          text: `[AI-Guard 拦截] path=${pathname} model=${verdict.model || "-"} cat=${verdict.category} score=${(verdict.score || 0).toFixed(2)}`,
+          text: `[AI-Guard 拦截] path=${safePath} model=${safeModel} cat=${verdict.category} score=${(verdict.score || 0).toFixed(2)}`,
         },
       }),
     });
@@ -517,20 +649,33 @@ async function sendWebhookAlert(env, verdict, pathname) {
   }
 }
 
+const ADMIN_NO_STORE_HEADERS = { "Cache-Control": "private, no-store" };
+
+function adminJson(data, init = {}) {
+  const headers = new Headers(init.headers || {});
+  for (const [k, v] of Object.entries(ADMIN_NO_STORE_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  return Response.json(data, { ...init, headers });
+}
+
+function isAcceptableAdminToken(tok) {
+  return isStrongAdminSecret(tok);
+}
+
 async function requireAdmin(request, env, { isWrite = false } = {}) {
   const adminTok = String(env.GUARD_ADMIN_TOKEN || "").trim();
   const auth = request.headers.get("authorization") || "";
   const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
   const headerTok = request.headers.get("x-guard-token") || bearer;
-  if (adminTok && headerTok && (await timingSafeTokenEqual(adminTok, headerTok))) {
+  if (isAcceptableAdminToken(adminTok) && headerTok && (await timingSafeTokenEqual(adminTok, headerTok))) {
     return null;
   }
   if (await verifyFeishuSessionCookie(request, env)) {
     if (isWrite) {
       const reqUrl = new URL(request.url);
-      const allowedOrigins = new Set([reqUrl.origin]);
       const panelOrigin = String(env.FEISHU_PANEL_ORIGIN || "").trim().replace(/\/+$/, "");
-      if (panelOrigin) allowedOrigins.add(panelOrigin);
+      const allowedOrigins = panelOrigin ? new Set([panelOrigin]) : new Set([reqUrl.origin]);
       const originHdr = String(request.headers.get("origin") || "").trim().replace(/\/+$/, "");
       const refererHdr = String(request.headers.get("referer") || "").trim();
       let sourceOrigin = originHdr;
@@ -542,16 +687,16 @@ async function requireAdmin(request, env, { isWrite = false } = {}) {
         }
       }
       if (!sourceOrigin || !allowedOrigins.has(sourceOrigin)) {
-        return Response.json(
+        return adminJson(
           { error: { message: "Cross-origin state-changing request rejected", code: "csrf_origin_mismatch" } },
           { status: 403 },
         );
       }
       const method = String(request.method || "").toUpperCase();
       if (method !== "DELETE") {
-        const ct = String(request.headers.get("content-type") || "").toLowerCase();
-        if (!ct.includes("application/json")) {
-          return Response.json(
+        const ctEssence = String(request.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        if (ctEssence !== "application/json") {
+          return adminJson(
             { error: { message: "Cookie-authenticated write requires application/json", code: "unsupported_media_type" } },
             { status: 415 },
           );
@@ -560,7 +705,7 @@ async function requireAdmin(request, env, { isWrite = false } = {}) {
     }
     return null;
   }
-  return Response.json({ error: { message: "Unauthorized", code: "unauthorized" } }, { status: 401 });
+  return adminJson({ error: { message: "Unauthorized", code: "unauthorized" } }, { status: 401 });
 }
 
 function defer(ctx, promise) {
@@ -571,10 +716,60 @@ function defer(ctx, promise) {
   }
 }
 
-async function persistAuditEntry({ request, url, env, memoryLogs, memoryImages, decision, verdict, upstreamStatus = null, latencyMs = 0, writeD1 = true }) {
+async function persistAuditEntry({
+  request,
+  url,
+  env,
+  adapterMeta = null,
+  memoryLogs,
+  memoryImages,
+  runtimeState = null,
+  stats = null,
+  decision,
+  verdict,
+  upstreamStatus = null,
+  latencyMs = 0,
+  writeD1 = true,
+  dedupByPath = false,
+}) {
+  if (!writeD1) return;
+
   const tokenHint = await maskTokenHint(request.headers);
-  const csamFlagged = isMinorCsamVerdict(verdict, env);
-  const scrubSafeContent = !writeD1 && Boolean(env?.AUDIT_DB);
+  const suppressMedia = shouldSuppressAuditMedia(verdict, decision, env);
+  const hardSuppressRecord = isHardSuppressedAudit(verdict, decision, env);
+  if (hardSuppressRecord) {
+    let shas = [];
+    let promptHashes = [];
+    if (verdict?.category === "suppressed_policy_hash" && Array.isArray(verdict?.suppressedMatchedKeys)) {
+      for (const mk of verdict.suppressedMatchedKeys) {
+        const s = String(mk || "").trim().toLowerCase();
+        if (!s) continue;
+        if (s.startsWith("prompt:")) promptHashes.push(s.slice(7));
+        else shas.push(s);
+      }
+    } else {
+      for (const im of verdict?.imageMeta || []) {
+        if (im?.sha256) shas.push(im.sha256);
+      }
+      for (const im of verdict?.previewImages || []) {
+        if (im?.sha256) shas.push(im.sha256);
+        if (im?.fullSha256) shas.push(im.fullSha256);
+      }
+      if (verdict?.promptHash) promptHashes.push(verdict.promptHash);
+    }
+    await suppressMediaHashes(
+      env,
+      memoryImages,
+      runtimeState?.suppressedMedia || null,
+      shas,
+      String(verdict?.category || decision),
+      {
+        memoryLogs,
+        memoryAllowlist: runtimeState?.memoryAllowlist || null,
+        promptHashes,
+      },
+    );
+  }
   const record = buildAuditRecord({
     path: url.pathname,
     method: request.method,
@@ -590,18 +785,19 @@ async function persistAuditEntry({ request, url, env, memoryLogs, memoryImages, 
     imageCount: verdict?.imageCount || 0,
     imageMeta: verdict?.imageMeta || [],
     fields: verdict?.fields || [],
-    clientIp: extractClientIp(request.headers, env),
+    clientIp: extractClientIp(request.headers, env, adapterMeta),
     tokenHint,
     userAgent: request.headers.get("user-agent") || "",
     upstreamStatus,
     latencyMs,
     errorMsg: verdict?.error || "",
-    scrubContent: scrubSafeContent,
-    purgeCsamMedia: csamFlagged,
+    scrubContent: false,
+    purgeCsamMedia: suppressMedia,
+    env,
   });
-  const tasks = [writeAuditLog(env, memoryLogs, record, { skipD1: !writeD1 })];
-  if (!csamFlagged && (writeD1 || !env?.AUDIT_DB)) {
-    tasks.push(writeAuditImages(env, memoryImages, verdict?.previewImages));
+  const tasks = [writeAuditLog(env, memoryLogs, record, { skipD1: false, runtimeState, stats, dedupByPath })];
+  if (!suppressMedia) {
+    tasks.push(writeAuditImages(env, memoryImages, verdict?.previewImages, runtimeState?.suppressedMedia || null));
   }
   await Promise.all(tasks);
 }
@@ -619,14 +815,46 @@ export function createGuardHandler() {
     memoryBans: new Map(),
     bansCache: null,
     memorySettings: new Map(),
+    lastKnownSettings: new Map(),
     settingsCache: new Map(),
     seenEvents: new Set(),
+    inflightEvents: new Set(),
     seenFailedAlerts: new Set(),
+    suppressedMedia: new Map(),
+    taskMediaMap: new Map(),
     tokenCache: new Map(),
     riskWatch: new Map(),
+    lastSweepAt: null,
+    lastSweepOk: null,
   };
 
-  return async function handleRequest(request, env = {}, ctx = undefined) {
+  const buildPrivacySnapshot = async (env = {}) => {
+    const chatLogRaw = await getGatewaySetting(env, runtimeState, "chat_log_allowed", String(env?.CHAT_LOG_ALLOWED || "false").toLowerCase());
+    const mediaLogRaw = String(env?.MEDIA_LOG_ALLOWED || "false").toLowerCase();
+    const rawTtl = Number(env?.RISK_WATCH_TTL_SEC ?? DEFAULT_RISK_WATCH_TTL_SEC);
+    const rawQuota = Number(env?.RISK_WATCH_MAX_FOLLOWUPS ?? DEFAULT_RISK_WATCH_MAX_FOLLOWUPS);
+    const rawLogDays = Number(env?.LOG_RETENTION_DAYS ?? 3);
+    const rawImgDays = Number(env?.IMAGE_RETENTION_DAYS ?? 2);
+    const sweepActive =
+      env?._SCHEDULED_SWEEP_ACTIVE !== undefined ? String(env._SCHEDULED_SWEEP_ACTIVE) === "true" : Boolean(env?.AUDIT_DB);
+    return {
+      chatLogAllowed: chatLogRaw === "true",
+      mediaLogAllowed: mediaLogRaw === "true",
+      settingsCacheTtlSec: 15,
+      riskWatchEscalation: String(env?.RISK_WATCH_ENABLED || "true").toLowerCase() !== "false",
+      riskWatchTtlSec: Math.max(60, Math.min(86400, Number.isFinite(rawTtl) ? rawTtl : DEFAULT_RISK_WATCH_TTL_SEC)),
+      riskWatchMaxFollowups: Math.max(1, Math.min(200, Number.isFinite(rawQuota) ? Math.floor(rawQuota) : DEFAULT_RISK_WATCH_MAX_FOLLOWUPS)),
+      secretRedaction: true,
+      csamZeroImageStorage: true,
+      scheduledRetentionSweep: sweepActive,
+      lastSweepAt: runtimeState.lastSweepAt,
+      lastSweepOk: runtimeState.lastSweepOk,
+      logRetentionDays: Number.isFinite(rawLogDays) && rawLogDays > 0 ? Math.min(3650, rawLogDays) : 3,
+      imageRetentionDays: Number.isFinite(rawImgDays) && rawImgDays > 0 ? Math.min(3650, rawImgDays) : 2,
+    };
+  };
+
+  async function handleRequest(request, env = {}, ctx = undefined, adapterMeta = null) {
     if (!stats.startedAt) stats.startedAt = new Date().toISOString();
     const url = new URL(request.url);
     const routePath = url.pathname.replace(/\/+$/, "") || "/";
@@ -636,12 +864,12 @@ export function createGuardHandler() {
       const effectiveEnv = await getDynamicModerationEnv(env, runtimeState);
       const cfg = parseConfig(effectiveEnv);
       const allowedRelayRaw = await getGatewaySetting(env, runtimeState, "allowed_relay_ips", String(env?.ALLOWED_RELAY_IPS || ""));
-      const relayIps = parseAllowedRelayIps(allowedRelayRaw);
-      const chatLogRaw = await getGatewaySetting(env, runtimeState, "chat_log_allowed", String(env?.CHAT_LOG_ALLOWED || "false").toLowerCase());
-      const mediaLogRaw = String(env?.MEDIA_LOG_ALLOWED || "false").toLowerCase();
+      const relayBoundary = parseRelayBoundary(allowedRelayRaw);
+      const privacy = await buildPrivacySnapshot(env);
       const routeKeys = Object.keys(getUpstreamRoutesMap(env));
       const isAdmin = !(await requireAdmin(request, env));
-      return Response.json({
+      const storageEngine = env?.AUDIT_DB?.isSqlite ? "sqlite" : env?.AUDIT_DB ? "d1" : "memory";
+      return adminJson({
         ok: true,
         service: "ai-guard",
         provider: cfg.provider,
@@ -654,22 +882,14 @@ export function createGuardHandler() {
         documentTimeoutMs: cfg.documentTimeoutMs,
         ossThumbWidth: cfg.ossThumbWidth,
         cacheEnabled: true,
-        relayAllowlistEnabled: relayIps.length > 0 || Boolean(String(env?.RELAY_SHARED_SECRET || "").trim()),
+        relayAllowlistEnabled:
+          relayBoundary.malformed || relayBoundary.ips.length > 0 || Boolean(String(env?.RELAY_SHARED_SECRET || "").trim()),
         feishuConfigured: isFeishuConfigured(env),
         routeCount: routeKeys.length,
         ...(isAdmin ? { routes: routeKeys } : {}),
         auditDbBound: Boolean(env?.AUDIT_DB),
-        privacy: {
-          chatLogAllowed: chatLogRaw === "true",
-          mediaLogAllowed: mediaLogRaw === "true",
-          riskWatchEscalation: String(env?.RISK_WATCH_ENABLED || "true").toLowerCase() !== "false",
-          riskWatchTtlSec: Math.max(60, Number(env?.RISK_WATCH_TTL_SEC || DEFAULT_RISK_WATCH_TTL_SEC)),
-          riskWatchMaxFollowups: Math.max(1, Number(env?.RISK_WATCH_MAX_FOLLOWUPS || DEFAULT_RISK_WATCH_MAX_FOLLOWUPS)),
-          secretRedaction: true,
-          csamZeroImageStorage: true,
-          logRetentionDays: Math.max(1, Number(env?.LOG_RETENTION_DAYS || 3)),
-          imageRetentionDays: Math.max(1, Number(env?.IMAGE_RETENTION_DAYS || 2)),
-        },
+        storageEngine,
+        privacy,
       });
     }
 
@@ -692,23 +912,27 @@ export function createGuardHandler() {
     if (routePath === "/_guard/stats") {
       const deny = await requireAdmin(request, env);
       if (deny) return deny;
-      return Response.json({ ok: true, auditDbBound: Boolean(env?.AUDIT_DB), stats });
+      return adminJson({ ok: true, auditDbBound: Boolean(env?.AUDIT_DB), stats });
     }
 
     if (routePath === "/_guard/logs") {
       const deny = await requireAdmin(request, env);
       if (deny) return deny;
-      const result = await queryAuditLogs(env, memoryLogs, url.searchParams);
-      return Response.json({ ok: true, ...result });
+      const [result, privacy] = await Promise.all([
+        queryAuditLogs(env, memoryLogs, url.searchParams),
+        buildPrivacySnapshot(env),
+      ]);
+      const storageEngine = env?.AUDIT_DB?.isSqlite ? "sqlite" : result.source;
+      return adminJson({ ok: true, storageEngine, privacy, ...result });
     }
 
     if (routePath === "/_guard/image") {
       const deny = await requireAdmin(request, env);
       if (deny) return deny;
       const sha = url.searchParams.get("sha") || "";
-      const img = await readAuditImage(env, memoryImages, sha);
+      const img = await readAuditImage(env, memoryImages, sha, runtimeState.suppressedMedia);
       if (!img) {
-        return Response.json({ error: { message: "Image not found", code: "not_found" } }, { status: 404 });
+        return adminJson({ error: { message: "Image not found", code: "not_found" } }, { status: 404 });
       }
       const sniffedMime = detectSafeRasterMime(img.bytes);
       const isTinyFixture = img.bytes.byteLength < 12 && ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(String(img.mimeType || "").toLowerCase());
@@ -721,7 +945,7 @@ export function createGuardHandler() {
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "Content-Disposition": "inline",
-            "Cache-Control": "private, max-age=86400",
+            "Cache-Control": "private, no-store",
           },
         });
       }
@@ -732,7 +956,7 @@ export function createGuardHandler() {
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "default-src 'none'; sandbox",
           "Content-Disposition": 'attachment; filename="artifact.bin"',
-          "Cache-Control": "private, max-age=86400",
+          "Cache-Control": "private, no-store",
         },
       });
     }
@@ -744,7 +968,7 @@ export function createGuardHandler() {
       if (method === "GET") {
         const snap = await getEffectiveSettingsSnapshot(env, runtimeState);
         const bans = await listActiveBans(env, runtimeState, 100);
-        return Response.json({
+        return adminJson({
           ok: true,
           config: snap.config,
           limits: DYNAMIC_THRESHOLD_LIMITS,
@@ -754,7 +978,7 @@ export function createGuardHandler() {
       if (method === "POST" || method === "PATCH") {
         const body = await request.json().catch(() => null);
         if (!body || typeof body !== "object") {
-          return Response.json({ error: { message: "Invalid JSON body", code: "bad_request" } }, { status: 400 });
+          return adminJson({ error: { message: "Invalid JSON body", code: "bad_request" } }, { status: 400 });
         }
         const updates = body.updates && typeof body.updates === "object" ? body.updates : body;
         const validated = [];
@@ -762,23 +986,23 @@ export function createGuardHandler() {
           if (k === "reason" || k === "updates") continue;
           const check = validateDynamicSettingUpdate(k, v);
           if (!check.ok) {
-            return Response.json({ error: { message: check.error, code: "validation_error" } }, { status: 400 });
+            return adminJson({ error: { message: check.error, code: "validation_error" } }, { status: 400 });
           }
           validated.push([check.key, check.value]);
         }
         try {
           await setGatewaySettingsBatch(env, runtimeState, validated);
         } catch (err) {
-          return Response.json(
+          return adminJson(
             { error: { message: `Failed to persist settings: ${String(err?.message || err)}`, code: "persistence_error" } },
             { status: 500 },
           );
         }
         const applied = Object.fromEntries(validated);
         const snap = await getEffectiveSettingsSnapshot(env, runtimeState);
-        return Response.json({ ok: true, applied, config: snap.config });
+        return adminJson({ ok: true, applied, config: snap.config });
       }
-      return Response.json({ error: { message: "Method not allowed", code: "method_not_allowed" } }, { status: 405 });
+      return adminJson({ error: { message: "Method not allowed", code: "method_not_allowed" } }, { status: 405 });
     }
 
     if (routePath === "/_guard/bans") {
@@ -787,7 +1011,7 @@ export function createGuardHandler() {
       if (deny) return deny;
       if (method === "GET") {
         const bans = await listActiveBans(env, runtimeState, 100);
-        return Response.json({ ok: true, count: bans.length, bans });
+        return adminJson({ ok: true, count: bans.length, bans });
       }
       if (method === "POST") {
         const body = await request.json().catch(() => null);
@@ -802,12 +1026,12 @@ export function createGuardHandler() {
           ttlHours: body?.ttlHours || 0,
         });
         if (!entry) {
-          return Response.json(
+          return adminJson(
             { error: { message: "Only valid pixel_user or user_id targets may be banned", code: "validation_error" } },
             { status: 400 },
           );
         }
-        return Response.json({ ok: true, ban: entry });
+        return adminJson({ ok: true, ban: entry });
       }
       if (method === "DELETE") {
         const body = await request.json().catch(() => null);
@@ -820,11 +1044,11 @@ export function createGuardHandler() {
           entityValue: uid,
         });
         if (!removed) {
-          return Response.json({ error: { message: "Invalid user target", code: "validation_error" } }, { status: 400 });
+          return adminJson({ error: { message: "Invalid user target", code: "validation_error" } }, { status: 400 });
         }
-        return Response.json({ ok: true, removed: uid.toLowerCase() });
+        return adminJson({ ok: true, removed: uid.toLowerCase() });
       }
-      return Response.json({ error: { message: "Method not allowed", code: "method_not_allowed" } }, { status: 405 });
+      return adminJson({ error: { message: "Method not allowed", code: "method_not_allowed" } }, { status: 405 });
     }
 
     if (routePath === "/_guard/allowlist" && String(request.method || "").toUpperCase() === "POST") {
@@ -833,7 +1057,7 @@ export function createGuardHandler() {
       const body = await request.json().catch(() => null);
       const promptHash = String(body?.promptHash || "").trim();
       if (!promptHash) {
-        return Response.json({ error: { message: "promptHash is required", code: "validation_error" } }, { status: 400 });
+        return adminJson({ error: { message: "promptHash is required", code: "validation_error" } }, { status: 400 });
       }
       const entry = await upsertPromptAllowlist(env, runtimeState.memoryAllowlist, {
         promptHash,
@@ -841,9 +1065,16 @@ export function createGuardHandler() {
         sampleText: body?.sampleText || "",
         note: body?.note || "Admin API allowlist",
         addedBy: body?.addedBy || "admin_api",
-        ttlDays: Number(body?.ttlDays || 30),
+        ttlDays: body?.ttlDays === undefined ? 30 : Number(body.ttlDays),
+        suppressedSet: runtimeState.suppressedMedia,
       });
-      return Response.json({ ok: true, entry });
+      if (!entry) {
+        return adminJson(
+          { error: { message: "Invalid or policy-suppressed promptHash, profile, or ttlDays", code: "validation_error" } },
+          { status: 400 },
+        );
+      }
+      return adminJson({ ok: true, entry });
     }
 
     if (routePath === "/_guard/feishu/review-card" && String(request.method || "").toUpperCase() === "POST") {
@@ -851,7 +1082,7 @@ export function createGuardHandler() {
       if (deny) return deny;
       const body = await request.json().catch(() => null);
       if (!body || typeof body !== "object" || !body.markdown) {
-        return Response.json({ error: { message: "markdown is required", code: "validation_error" } }, { status: 400 });
+        return adminJson({ error: { message: "markdown is required", code: "validation_error" } }, { status: 400 });
       }
       const res = await sendFeishuReviewCard(env, runtimeState, {
         requestUrl: request.url,
@@ -865,7 +1096,7 @@ export function createGuardHandler() {
         imageSha: body.imageSha || "",
         buttons: body.buttons || [],
       });
-      return Response.json(res, { status: res.ok ? 200 : 502 });
+      return adminJson(res, { status: res.ok ? 200 : 502 });
     }
 
     if (routePath === "/panel" || routePath === "/_guard/panel") {
@@ -873,7 +1104,7 @@ export function createGuardHandler() {
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
+          "Cache-Control": "private, no-store",
         },
       });
     }
@@ -896,12 +1127,35 @@ export function createGuardHandler() {
       return Response.redirect(`${url.origin}/panel`, 302);
     }
 
-    // H03/H09: Enforce trusted relay origin (IP allowlist and/or optional shared secret) BEFORE any moderation spend or upstream proxy.
-    const allowedRelayRaw = await getGatewaySetting(env, runtimeState, "allowed_relay_ips", String(env?.ALLOWED_RELAY_IPS || ""));
-    const allowedRelayIps = parseAllowedRelayIps(allowedRelayRaw);
-    if (allowedRelayIps.length > 0) {
-      const trustedIp = extractTrustedRelayIp(request.headers, env);
-      if (!trustedIp || !allowedRelayIps.includes(trustedIp)) {
+    // H03/H09/R3-H14: Enforce trusted relay origin BEFORE any moderation spend or upstream proxy.
+    const globalClosed = String(env?.FAIL_MODE || "open").toLowerCase() === "closed";
+    const staticRelayRaw = String(env?.ALLOWED_RELAY_IPS || "");
+    const mustEstablishAuthoritativeRelay =
+      globalClosed ||
+      (Boolean(env?.AUDIT_DB) &&
+        (!staticRelayRaw.trim() || staticRelayRaw.trim() === "*") &&
+        !runtimeState.lastKnownSettings.has("allowed_relay_ips"));
+    let allowedRelayRaw = "";
+    try {
+      allowedRelayRaw = await getGatewaySetting(env, runtimeState, "allowed_relay_ips", staticRelayRaw, {
+        throwOnDbError: mustEstablishAuthoritativeRelay,
+      });
+    } catch {
+      return Response.json(
+        { error: { message: "Service unavailable: relay boundary settings unreachable", code: "settings_store_unavailable" } },
+        { status: 503 },
+      );
+    }
+    const relayBoundary = parseRelayBoundary(allowedRelayRaw);
+    if (relayBoundary.malformed) {
+      return Response.json(
+        { error: { message: "Service unavailable: malformed ALLOWED_RELAY_IPS configuration", code: "relay_allowlist_misconfigured" } },
+        { status: 503 },
+      );
+    }
+    if (!relayBoundary.unrestricted && relayBoundary.ips.length > 0) {
+      const trustedIp = extractTrustedRelayIp(request.headers, env, adapterMeta);
+      if (!trustedIp || !relayBoundary.ips.includes(trustedIp)) {
         return Response.json(
           {
             error: {
@@ -981,111 +1235,242 @@ export function createGuardHandler() {
 
     const effectiveEnv = await getDynamicModerationEnv(env, runtimeState);
     const cfg = parseConfig(effectiveEnv);
-    const headerUserId = extractRequestUserId(request.headers);
+    const allHeaderUserIds = extractAllRequestUserIds(request.headers);
+    const headerUserId = allHeaderUserIds[0] || "";
     const reqStart = Date.now();
     let auditPending = null;
     const isChatRoute = isChatSubmission(request.method, route.upstreamPath);
     const isMediaRoute = isMediaSubmission(request.method, route.upstreamPath);
     const isFileRoute = isFileUploadSubmission(request.method, route.upstreamPath);
     let profile = isChatRoute ? "oai_chat" : "muse_media";
+    const effectiveFailMode =
+      isChatRoute && env?.CHAT_FAIL_MODE
+        ? String(env.CHAT_FAIL_MODE).toLowerCase() === "closed"
+          ? "closed"
+          : "open"
+        : cfg.failMode;
 
-    if (headerUserId) {
-      const headerBanHit = await findMatchingBan(env, runtimeState, [], headerUserId).catch(() => null);
-      if (headerBanHit) {
-        const banVerdict = {
-          checked: false,
-          banned: true,
-          profile,
-          provider: "edge_ban",
-          model: "",
-          endUserId: headerUserId,
-          fields: [`policy:${profile}`, `uid:${headerUserId}`, `ban:${headerBanHit.entity_value || headerUserId}`],
-          latencyMs: Date.now() - reqStart,
-          allowed: false,
-          category: "user_banned",
-          score: 1,
-          scores: { risk_tier: "unsafe", unsafe_prob: 1 },
-          reason: headerBanHit.reason || `Blocked banned user (${headerBanHit.entity_value || headerUserId})`,
-        };
-        recordAudit(stats, banVerdict, url.pathname);
-        defer(
-          ctx,
-          persistAuditEntry({
-            request,
-            url,
-            env,
-            memoryLogs,
-            memoryImages,
-            decision: "blocked",
-            verdict: banVerdict,
-            upstreamStatus: null,
-            latencyMs: banVerdict.latencyMs,
-            writeD1: true,
-          }),
-        );
-        return Response.json(
-          {
-            error: {
-              message: "您的账号因触发安全策略已被限制访问，如有疑问请联系管理员",
-              type: "invalid_request_error",
-              code: "user_banned",
-              category: "user_banned",
-            },
+    const respondBannedUser = (banHit, uidVal, fieldsList = []) => {
+      const banVerdict = {
+        checked: false,
+        banned: true,
+        profile,
+        provider: "edge_ban",
+        model: "",
+        endUserId: uidVal,
+        fields: [`policy:${profile}`, `uid:${uidVal}`, `ban:${banHit.entity_value || uidVal}`, ...fieldsList],
+        latencyMs: Date.now() - reqStart,
+        allowed: false,
+        category: "user_banned",
+        score: 1,
+        scores: { risk_tier: "unsafe", unsafe_prob: 1 },
+        reason: banHit.reason || `Blocked banned user (${banHit.entity_value || uidVal})`,
+      };
+      recordAudit(stats, banVerdict, url.pathname);
+      defer(
+        ctx,
+        persistAuditEntry({
+          request,
+          url,
+          env,
+          adapterMeta,
+          memoryLogs,
+          memoryImages,
+          runtimeState,
+          stats,
+          decision: "blocked",
+          verdict: banVerdict,
+          upstreamStatus: null,
+          latencyMs: banVerdict.latencyMs,
+          writeD1: true,
+        }),
+      );
+      return Response.json(
+        {
+          error: {
+            message: "您的账号因触发安全策略已被限制访问，如有疑问请联系管理员",
+            type: "invalid_request_error",
+            code: "user_banned",
+            category: "user_banned",
           },
-          { status: 403 },
+        },
+        { status: 403 },
+      );
+    };
+
+    if (allHeaderUserIds.length > 0) {
+      let headerBanHit = null;
+      try {
+        headerBanHit = await findMatchingBan(env, runtimeState, [], allHeaderUserIds, {
+          throwOnDbError: effectiveFailMode === "closed",
+        });
+      } catch {
+        return Response.json(
+          { error: { message: "Service unavailable: ban store unreachable under closed fail-mode", code: "ban_store_unavailable" } },
+          { status: 503 },
         );
+      }
+      if (headerBanHit) {
+        return respondBannedUser(headerBanHit, headerUserId);
       }
     }
 
     const isChatPaused =
       isChatRoute && (await getGatewaySetting(env, runtimeState, "chat_moderation", "active")) === "paused";
-
-    if ((isChatRoute && !isChatPaused) || isMediaRoute || isFileRoute) {
-      const cl = Number(request.headers.get("content-length") || 0);
-      if (cl > cfg.maxInspectBytes) {
-        auditPending = {
-          profile,
-          decision: "payload_too_large",
-          verdict: {
-            category: cfg.failMode === "closed" ? "payload_too_large" : "skipped",
-            score: 0,
-            fields: [`content-length:${cl}`],
-            error: cfg.failMode === "closed" ? "Payload too large (blocked)" : "Payload too large (fail-open)",
-            latencyMs: 0,
+    const hasMutatingBody = request.method !== "GET" && request.method !== "HEAD" && Boolean(request.body);
+    const reqEncoding = String(request.headers.get("content-encoding") || "").trim().toLowerCase();
+    if (isMutatingMethod(request.method) && reqEncoding && reqEncoding !== "identity") {
+      return Response.json(
+        {
+          error: {
+            message: `Unsupported request Content-Encoding (${reqEncoding}); send uncompressed request body`,
+            type: "invalid_request_error",
+            code: "unsupported_content_encoding",
           },
+        },
+        { status: 415 },
+      );
+    }
+    let forwardBody = hasMutatingBody ? request.body : undefined;
+    let preReadBytes = null;
+
+    const declaredCl = Number(request.headers.get("content-length") || 0);
+    if (hasMutatingBody) {
+      if (declaredCl > cfg.maxInspectBytes) {
+        const overVerdict = {
+          category: "payload_too_large",
+          score: 1,
+          fields: [`content-length:${declaredCl}`],
+          error: "Declared Content-Length exceeded MAX_INSPECT_BYTES",
+          latencyMs: Date.now() - reqStart,
         };
-        if (cfg.failMode === "closed") {
-          defer(
-            ctx,
-            persistAuditEntry({
-              request,
-              url,
-              env,
-              memoryLogs,
-              memoryImages,
-              decision: auditPending.decision,
-              verdict: auditPending.verdict,
-              upstreamStatus: 413,
-              latencyMs: Date.now() - reqStart,
-            }),
-          );
+        defer(
+          ctx,
+          persistAuditEntry({
+            request,
+            url,
+            env: effectiveEnv,
+            adapterMeta,
+            memoryLogs,
+            memoryImages,
+            runtimeState,
+            stats,
+            decision: "payload_too_large",
+            verdict: overVerdict,
+            upstreamStatus: 413,
+            latencyMs: overVerdict.latencyMs,
+          }),
+        );
+        return Response.json(
+          { error: { message: "Payload too large for safety inspection", type: "invalid_request_error", code: "payload_too_large" } },
+          { status: 413 },
+        );
+      }
+      let readRes;
+      try {
+        readRes = await readBodyWithByteLimit(request, cfg.maxInspectBytes);
+      } catch (err) {
+        if (String(err?.message || "") === "inspect_memory_busy") {
           return Response.json(
-            { error: { message: "Payload too large for safety inspection", type: "invalid_request_error", code: "payload_too_large" } },
-            { status: 413 },
+            { error: { message: "AI-Guard busy (in-flight inspection budget exceeded)", code: "inspect_memory_busy" } },
+            { status: 503, headers: { "Retry-After": "2" } },
           );
         }
-      } else {
-        const cloned = request.clone();
-        const verdict = await runPreflightModeration(cloned, effectiveEnv, {
+        readRes = { bytes: null, exceeded: false };
+      }
+      if (readRes.exceeded) {
+        const overVerdict = {
+          category: "payload_too_large",
+          score: 1,
+          fields: ["stream:payload_too_large"],
+          error: "Streamed payload exceeded MAX_INSPECT_BYTES",
+          latencyMs: Date.now() - reqStart,
+        };
+        defer(
+          ctx,
+          persistAuditEntry({
+            request,
+            url,
+            env: effectiveEnv,
+            adapterMeta,
+            memoryLogs,
+            memoryImages,
+            runtimeState,
+            stats,
+            decision: "payload_too_large",
+            verdict: overVerdict,
+            upstreamStatus: 413,
+            latencyMs: overVerdict.latencyMs,
+          }),
+        );
+        return Response.json(
+          { error: { message: "Payload too large for safety inspection", type: "invalid_request_error", code: "payload_too_large" } },
+          { status: 413 },
+        );
+      }
+      preReadBytes = readRes.bytes || new Uint8Array(0);
+      forwardBody = preReadBytes;
+    }
+
+    // Enforce body-based bans even when preflight is paused or skipped (count_tokens, paused chat, unmoderated POST)
+    if (preReadBytes && preReadBytes.byteLength > 0 && ((isChatRoute && isChatPaused) || !(isChatRoute || isMediaRoute || isFileRoute))) {
+      const ctLow = String(request.headers.get("content-type") || "").toLowerCase();
+      if (ctLow.includes("json")) {
+        try {
+          const parsedQuick = JSON.parse(new TextDecoder("utf-8", { fatal: false }).decode(preReadBytes));
+          const bodyUids = [parsedQuick?.user, parsedQuick?.metadata?.user_id]
+            .filter((x) => typeof x === "string")
+            .map((x) => x.trim())
+            .filter((x) => x && !/^sk-/i.test(x) && !canonicalizeIp(x) && !x.includes("@"))
+            .map((x) => x.slice(0, 64));
+          if (bodyUids.length > 0) {
+            const bodyBanHit = await findMatchingBan(env, runtimeState, [], [...allHeaderUserIds, ...bodyUids], {
+              throwOnDbError: effectiveFailMode === "closed",
+            }).catch((e) => (effectiveFailMode === "closed" ? { _dbErr: e } : null));
+            if (bodyBanHit?._dbErr) {
+              return Response.json(
+                { error: { message: "Service unavailable: ban store unreachable under closed fail-mode", code: "ban_store_unavailable" } },
+                { status: 503 },
+              );
+            }
+            if (bodyBanHit) {
+              return respondBannedUser(bodyBanHit, headerUserId || bodyUids[0], ["user"]);
+            }
+          }
+        } catch {
+          // Ignore malformed JSON on non-moderated routes
+        }
+      }
+    }
+
+    if ((isChatRoute && !isChatPaused) || isMediaRoute || isFileRoute) {
+      {
+        const preflightTokenHint = await maskTokenHint(request.headers);
+        const inspectTarget = { headers: request.headers, _preReadBytes: preReadBytes || new Uint8Array(0) };
+        const verdict = await runPreflightModeration(inspectTarget, effectiveEnv, {
           routeAlias: route.alias,
           isChatRoute,
           isFileUpload: isFileRoute,
           headerUserId,
+          allHeaderUserIds,
+          tokenHint: preflightTokenHint,
           memoryCache,
           memoryAllowlist: runtimeState.memoryAllowlist,
           watchCheckFn: (lookupKeys) => checkRiskWatch(runtimeState.riskWatch, lookupKeys),
-          banCheckFn: (candidateMeta, bodyEndUserId) =>
-            findMatchingBan(env, runtimeState, candidateMeta, headerUserId || bodyEndUserId || ""),
+          banCheckFn: (candidateMeta, bodyEndUserIds) => {
+            const extraIds = Array.isArray(bodyEndUserIds) ? bodyEndUserIds : bodyEndUserIds ? [bodyEndUserIds] : [];
+            return findMatchingBan(env, runtimeState, candidateMeta, [...allHeaderUserIds, ...extraIds].filter(Boolean), {
+              throwOnDbError: effectiveFailMode === "closed",
+            });
+          },
+          checkSuppressedFn: async (promptHash, imgs = [], docs = [], metas = []) => {
+            const keys = [];
+            if (promptHash) keys.push(`prompt:${promptHash}`);
+            for (const x of imgs) if (x?.fullSha256 || x?.sha256) keys.push(x.fullSha256 || x.sha256);
+            for (const x of docs) if (x?.fullSha256 || x?.sha256) keys.push(x.fullSha256 || x.sha256);
+            for (const x of metas) if (x?.sha256) keys.push(x.sha256);
+            return findSuppressedMatches(effectiveEnv, runtimeState.suppressedMedia, keys);
+          },
           ctx,
         });
         profile = verdict.profile || profile;
@@ -1100,42 +1485,63 @@ export function createGuardHandler() {
           }
         }
         recordAudit(stats, verdict, url.pathname);
-        console.log(
-          JSON.stringify({
-            event: "guard_preflight",
-            route: route.alias,
-            path: url.pathname,
-            profile,
-            allowed: verdict.allowed,
-            cached: verdict.cached || undefined,
-            category: verdict.category,
-            score: verdict.score,
-            provider: verdict.provider || "",
-            fields: verdict.fields || undefined,
-            latencyMs: verdict.latencyMs,
-            error: verdict.error || undefined,
-          }),
-        );
+        const prelimDecision = resolveDecisionLabel(verdict);
+        // Arm preflight-triggered RiskWatch BEFORE forwarding upstream so concurrent burst turns cannot slip through
+        applyRiskWatchAfterVerdict(runtimeState.riskWatch, effectiveEnv, {
+          decision: prelimDecision,
+          verdict,
+          upstreamStatus: null,
+        });
+        const logToStdout =
+          !verdict.allowed ||
+          Boolean(verdict.error) ||
+          isRiskEscalationTrigger(prelimDecision, verdict, null) ||
+          String(env?.STDOUT_PREFLIGHT_LOG || "").toLowerCase() === "true";
+        if (logToStdout) {
+          console.log(
+            JSON.stringify({
+              event: "guard_preflight",
+              route: route.alias,
+              path: redactSensitiveText(url.pathname).slice(0, 160),
+              profile,
+              allowed: verdict.allowed,
+              cached: verdict.cached || undefined,
+              category: verdict.category,
+              score: verdict.score,
+              provider: redactSensitiveText(verdict.provider || "").slice(0, 64),
+              fields:
+                isMinorCsamVerdict(verdict, effectiveEnv)
+                  ? undefined
+                  : Array.isArray(verdict.fields)
+                    ? verdict.fields.map((f) => redactSensitiveText(String(f)))
+                    : undefined,
+              latencyMs: verdict.latencyMs,
+              error: verdict.error
+                ? verdict.category === "provider_safety_block"
+                  ? "moderation_provider_safety_refusal"
+                  : redactSensitiveText(String(verdict.error))
+                : undefined,
+            }),
+          );
+        }
 
         auditPending = {
           profile,
-          decision: resolveDecisionLabel(verdict),
+          decision: prelimDecision,
           verdict,
         };
 
         if (!verdict.allowed) {
-          applyRiskWatchAfterVerdict(runtimeState.riskWatch, effectiveEnv, {
-            decision: auditPending.decision,
-            verdict: auditPending.verdict,
-            upstreamStatus: null,
-          });
           const alertTasks = [
             persistAuditEntry({
               request,
               url,
-              env,
+              env: effectiveEnv,
+              adapterMeta,
               memoryLogs,
               memoryImages,
+              runtimeState,
+              stats,
               decision: auditPending.decision,
               verdict: auditPending.verdict,
               upstreamStatus: null,
@@ -1145,8 +1551,8 @@ export function createGuardHandler() {
           ];
           if (!verdict.banned) {
             alertTasks.push(
-              sendWebhookAlert(env, verdict, url.pathname),
-              sendFeishuAlertCard(env, runtimeState, {
+              sendWebhookAlert(effectiveEnv, verdict, url.pathname),
+              sendFeishuAlertCard(effectiveEnv, runtimeState, {
                 requestUrl: request.url,
                 decision: auditPending.decision,
                 verdict: auditPending.verdict,
@@ -1167,6 +1573,19 @@ export function createGuardHandler() {
                 },
               },
               { status: 403 },
+            );
+          }
+          if (verdict.httpStatus === 503 || verdict.storageError) {
+            return Response.json(
+              {
+                error: {
+                  message: verdict.reason || "Safety preflight storage unavailable (fail-closed)",
+                  type: "api_error",
+                  code: "safety_storage_unavailable",
+                  category: verdict.category,
+                },
+              },
+              { status: 503 },
             );
           }
           if (verdict.httpStatus === 413) {
@@ -1221,45 +1640,41 @@ export function createGuardHandler() {
           );
         }
 
-        if (verdict.category === "moderation_error") {
-          defer(
-            ctx,
-            sendFeishuAlertCard(env, runtimeState, {
-              requestUrl: request.url,
-              decision: auditPending.decision,
-              verdict,
-              pathname: url.pathname,
-              profile,
-            }),
-          );
-        }
+        // R3-H7: Defer moderation_error (fail_open) Feishu alert until AFTER upstream response is known
+        // so a subsequent upstream safety refusal never leaks prompt text externally before suppression.
       }
     }
 
     const targetUrl = `${route.upstreamBase}${route.upstreamPath}${url.search}`;
+    const forwardHeaders = buildForwardHeaders(request.headers, STRIP_UPSTREAM_REQUEST_HEADERS);
+    if (preReadBytes instanceof Uint8Array) {
+      forwardHeaders.set("content-length", String(preReadBytes.byteLength));
+    }
     const init = {
       method: request.method,
-      headers: buildForwardHeaders(request.headers, STRIP_UPSTREAM_REQUEST_HEADERS),
+      headers: forwardHeaders,
       redirect: "manual",
+      ...(request.signal ? { signal: request.signal } : {}),
     };
-    if (request.method !== "GET" && request.method !== "HEAD" && request.body) {
-      init.body = request.body;
-      init.duplex = "half";
+    if (hasMutatingBody && forwardBody !== undefined) {
+      init.body = forwardBody;
+      if (!(forwardBody instanceof Uint8Array)) {
+        init.duplex = "half";
+      }
     }
 
-    const isPoll = !auditPending && isTaskStatusPoll(request.method, route.upstreamPath);
-    const isUnmodPost = !auditPending && String(request.method || "").toUpperCase() === "POST";
     let upstreamRes;
     try {
       upstreamRes = await fetch(targetUrl, init);
     } catch (err) {
-      const errMsg = `Upstream network error: ${String(err?.message || err).slice(0, 320)}`;
+      const errMsg = `Upstream network error: ${redactSensitiveText(String(err?.message || err)).slice(0, 240)}`;
       const baseVerdict = auditPending?.verdict || {};
       const netVerdict = {
         ...baseVerdict,
+        suppressMedia: true,
         category: "upstream_network_error",
         provider: baseVerdict.provider || "upstream",
-        error: baseVerdict.error ? `${baseVerdict.error} | ${errMsg}` : errMsg,
+        error: baseVerdict.error ? `${redactSensitiveText(String(baseVerdict.error)).slice(0, 160)} | ${errMsg}` : errMsg,
       };
       defer(
         ctx,
@@ -1267,8 +1682,11 @@ export function createGuardHandler() {
           request,
           url,
           env,
+          adapterMeta,
           memoryLogs,
           memoryImages,
+          runtimeState,
+          stats,
           decision: "upstream_failed",
           verdict: netVerdict,
           upstreamStatus: 502,
@@ -1281,57 +1699,184 @@ export function createGuardHandler() {
         { status: 502 },
       );
     }
-    const isMediaAudit = Boolean(auditPending && !isChatProfile(auditPending.profile));
+    const isPoll = isTaskStatusPoll(request.method, route.upstreamPath);
+    const isPausedChat = Boolean(isChatRoute && isChatPaused);
+    const isUnmodPost = request.method === "POST" && !auditPending && !isPausedChat && !isMediaRoute && !isFileRoute;
+    const isMediaAudit = Boolean(auditPending && !isChatProfile(auditPending.profile) && !isFileRoute);
+    const chatLogAllowedDynamic =
+      isPausedChat || isUnmodPost || (auditPending && !isFileRoute && isChatProfile(auditPending.profile))
+        ? await getGatewaySetting(
+            env,
+            runtimeState,
+            "chat_log_allowed",
+            String(env?.CHAT_LOG_ALLOWED || "false").toLowerCase(),
+          )
+        : "false";
+    const shouldCloneForUnmod = isUnmodPost && !isCountTokensPath(route.upstreamPath) && chatLogAllowedDynamic === "true";
+    const isJsonChatResponse =
+      (Boolean(auditPending && isChatProfile(auditPending.profile) && !isFileRoute) || isPausedChat) &&
+      (upstreamRes.headers.get("content-type") || "").toLowerCase().includes("json");
     const bodyClone =
-      ((auditPending && (isMediaAudit || upstreamRes.status >= 400)) || isPoll || isUnmodPost) &&
+      ((auditPending && (isMediaAudit || isJsonChatResponse || upstreamRes.status >= 400)) ||
+        (isPausedChat && (isJsonChatResponse || upstreamRes.status >= 400)) ||
+        (isUnmodPost && (shouldCloneForUnmod || upstreamRes.status >= 400)) ||
+        isPoll) &&
       shouldInspectUpstreamBody(upstreamRes)
         ? upstreamRes.clone()
         : null;
 
     if (auditPending) {
+      // R4: For async media submissions (/v1/videos, /v1/images/*), save task_id -> digest link BEFORE
+      // returning the response to the client so an immediate follow-up poll can never outrace background persistence.
+      let preInspectedMediaInfo = undefined;
+      if (isMediaAudit && bodyClone) {
+        preInspectedMediaInfo = await inspectUpstreamResponse(bodyClone, upstreamRes.status);
+        const vPre = auditPending.verdict || {};
+        if (preInspectedMediaInfo?.taskId && !preInspectedMediaInfo.failed) {
+          const taskShas = [];
+          for (const im of vPre.imageMeta || []) if (im?.sha256) taskShas.push(im.sha256);
+          for (const im of vPre.previewImages || []) if (im?.fullSha256 || im?.sha256) taskShas.push(im.fullSha256 || im.sha256);
+          if (taskShas.length > 0 || vPre.promptHash) {
+            const subTokenHint = (await maskTokenHint(request.headers)) || "anon";
+            const scopedTaskKey = `${route.alias}:${subTokenHint}:${preInspectedMediaInfo.taskId}`;
+            await saveAsyncTaskDigests(effectiveEnv, runtimeState.taskMediaMap, scopedTaskKey, taskShas, vPre.promptHash || "");
+          }
+        }
+      }
       defer(
         ctx,
         (async () => {
-          const info = await inspectUpstreamResponse(bodyClone, upstreamRes.status);
+          const info =
+            preInspectedMediaInfo !== undefined
+              ? preInspectedMediaInfo
+              : await inspectUpstreamResponse(bodyClone, upstreamRes.status);
           const v = auditPending.verdict || {};
           const fields = Array.isArray(v.fields) ? [...v.fields] : [];
           if (info?.taskId && !fields.includes(`task:${info.taskId}`)) {
             fields.push(`task:${info.taskId}`);
           }
+          const upstreamFailed = upstreamRes.status >= 400 || Boolean(info?.failed);
+          const finalDecision = upstreamFailed
+            ? info?.safetyRefusal
+              ? "upstream_safety_refusal"
+              : "upstream_failed"
+            : auditPending.decision;
+          const ambiguousUpstreamError = Boolean(upstreamFailed && !info?.parsedJson);
           const enriched = {
             ...v,
+            ...(finalDecision === "upstream_safety_refusal"
+              ? { category: "upstream_safety_refusal", hardSuppress: true, suppressMedia: true, promptText: "", previewImages: [] }
+              : {}),
+            ...(ambiguousUpstreamError ? { suppressMedia: true } : {}),
             fields,
             error: v.error || info?.errorMsg || "",
           };
-          const finalDecision =
-            upstreamRes.status >= 400 && info?.safetyRefusal ? "upstream_safety_refusal" : auditPending.decision;
-          applyRiskWatchAfterVerdict(runtimeState.riskWatch, env, {
-            decision: finalDecision,
-            verdict: enriched,
-            upstreamStatus: upstreamRes.status,
-          });
-          const logAllowedSetting = isChatProfile(auditPending.profile)
-            ? await getGatewaySetting(env, runtimeState, "chat_log_allowed", String(env?.CHAT_LOG_ALLOWED || "false").toLowerCase())
-            : String(env?.MEDIA_LOG_ALLOWED || "false").toLowerCase();
+          if (finalDecision === "upstream_safety_refusal") {
+            applyRiskWatchAfterVerdict(runtimeState.riskWatch, effectiveEnv, {
+              decision: finalDecision,
+              verdict: enriched,
+              upstreamStatus: upstreamRes.status,
+            });
+          }
+          const logAllowedSetting = isFileRoute
+            ? String(env?.MEDIA_LOG_ALLOWED || "false").toLowerCase()
+            : isChatProfile(auditPending.profile)
+              ? chatLogAllowedDynamic
+              : String(env?.MEDIA_LOG_ALLOWED || "false").toLowerCase();
+          const retentionProfile = isFileRoute ? "muse_media" : auditPending.profile;
           const writeD1 = shouldPersistAuditToD1(
-            auditPending.profile,
+            retentionProfile,
             finalDecision,
             enriched,
             upstreamRes.status,
-            env,
+            effectiveEnv,
             logAllowedSetting,
           );
           await persistAuditEntry({
             request,
             url,
-            env,
+            env: effectiveEnv,
+            adapterMeta,
             memoryLogs,
             memoryImages,
+            runtimeState,
+            stats,
             decision: finalDecision,
             verdict: enriched,
             upstreamStatus: upstreamRes.status,
             latencyMs: v.latencyMs || Date.now() - reqStart,
             writeD1,
+          });
+          if (v.category === "moderation_error" || finalDecision === "upstream_safety_refusal") {
+            await sendFeishuAlertCard(effectiveEnv, runtimeState, {
+              requestUrl: request.url,
+              decision: finalDecision,
+              verdict: enriched,
+              pathname: url.pathname,
+              profile: auditPending.profile,
+            });
+          }
+        })(),
+      );
+    } else if (isPausedChat) {
+      defer(
+        ctx,
+        (async () => {
+          if (upstreamRes.status < 400 && !isJsonChatResponse && chatLogAllowedDynamic !== "true") return;
+          const info = bodyClone ? await inspectUpstreamResponse(bodyClone, upstreamRes.status) : null;
+          const failed = upstreamRes.status >= 400 || Boolean(info?.failed);
+          if (!failed && chatLogAllowedDynamic !== "true") return;
+          const dec = failed ? (info?.safetyRefusal ? "upstream_safety_refusal" : "upstream_failed") : "skipped";
+          let derivedHash = "";
+          let derivedMeta = [];
+          if (dec === "upstream_safety_refusal" && preReadBytes && preReadBytes.byteLength > 0) {
+            const ex = await extractAuditInput({ headers: request.headers, _preReadBytes: preReadBytes }, cfg, { isChatRoute: true }).catch(() => null);
+            if (ex) {
+              derivedMeta = ex.imageMeta || [];
+              const effProf = resolvePolicyProfile({
+                isChatRoute: true,
+                model: ex.model || info?.model || "",
+                routeAlias: route.alias,
+                hasDocsOrTools: (ex.documents || []).length > 0,
+                hasImages: (ex.images || []).length > 0,
+              });
+              derivedHash = await computeModerationDigest(effProf, {
+                text: ex.text,
+                images: ex.images,
+                documents: ex.documents,
+                imageMeta: ex.imageMeta,
+              }).catch(() => "");
+            }
+          }
+          await persistAuditEntry({
+            request,
+            url,
+            env: effectiveEnv,
+            adapterMeta,
+            memoryLogs,
+            memoryImages,
+            runtimeState,
+            stats,
+            decision: dec,
+            verdict: {
+              model: info?.model || "",
+              category:
+                dec === "upstream_safety_refusal"
+                  ? "upstream_safety_refusal"
+                  : failed
+                    ? info?.status || `http_${upstreamRes.status}`
+                    : "chat_paused",
+              hardSuppress: dec === "upstream_safety_refusal",
+              suppressMedia: dec === "upstream_safety_refusal",
+              promptHash: derivedHash,
+              imageMeta: derivedMeta,
+              score: 0,
+              fields: [`policy:${profile}`],
+              error: info?.errorMsg || "",
+            },
+            upstreamStatus: upstreamRes.status,
+            latencyMs: Date.now() - reqStart,
+            writeD1: true,
           });
         })(),
       );
@@ -1339,29 +1884,56 @@ export function createGuardHandler() {
       defer(
         ctx,
         (async () => {
-          const info = await inspectUpstreamResponse(bodyClone, upstreamRes.status);
-          const skipCountTokens =
-            isCountTokensPath(route.upstreamPath) &&
-            upstreamRes.status < 400 &&
-            !info?.failed &&
-            String(env?.CHAT_LOG_ALLOWED || "").toLowerCase() !== "true";
+          if (upstreamRes.status < 400 && chatLogAllowedDynamic !== "true") {
+            return;
+          }
+          const info = bodyClone ? await inspectUpstreamResponse(bodyClone, upstreamRes.status) : null;
+          const failed = upstreamRes.status >= 400 || Boolean(info?.failed);
+          if (!failed && chatLogAllowedDynamic !== "true") return;
+          const dec = failed ? (info?.safetyRefusal ? "upstream_safety_refusal" : "upstream_failed") : "unmoderated_post";
+          let derivedHash = "";
+          let derivedMeta = [];
+          if (dec === "upstream_safety_refusal" && preReadBytes && preReadBytes.byteLength > 0) {
+            const ex = await extractAuditInput({ headers: request.headers, _preReadBytes: preReadBytes }, cfg, { isChatRoute: false }).catch(() => null);
+            if (ex) {
+              derivedMeta = ex.imageMeta || [];
+              derivedHash = await computeModerationDigest("muse_media", {
+                text: ex.text,
+                images: ex.images,
+                documents: ex.documents,
+                imageMeta: ex.imageMeta,
+              }).catch(() => "");
+            }
+          }
           await persistAuditEntry({
             request,
             url,
-            env,
+            env: effectiveEnv,
+            adapterMeta,
             memoryLogs,
             memoryImages,
-            decision: "unmoderated_post",
+            runtimeState,
+            stats,
+            decision: dec,
             verdict: {
               model: info?.model || "",
-              category: info?.failed ? info.status || `http_${upstreamRes.status}` : "unmoderated",
+              category:
+                dec === "upstream_safety_refusal"
+                  ? "upstream_safety_refusal"
+                  : failed
+                    ? info?.status || `http_${upstreamRes.status}`
+                    : "unmoderated",
+              hardSuppress: dec === "upstream_safety_refusal",
+              suppressMedia: dec === "upstream_safety_refusal",
+              promptHash: derivedHash,
+              imageMeta: derivedMeta,
               score: 0,
               fields: info?.taskId ? [`task:${info.taskId}`] : [],
               error: info?.errorMsg || "",
             },
             upstreamStatus: upstreamRes.status,
             latencyMs: Date.now() - reqStart,
-            writeD1: !skipCountTokens,
+            writeD1: true,
           });
         })(),
       );
@@ -1373,15 +1945,46 @@ export function createGuardHandler() {
           if (!info?.failed) return;
           const pathTid = url.pathname.replace(/\/+$/, "").split("/").pop() || "";
           const tid = info.taskId || pathTid;
+          const pollDecision = info.safetyRefusal ? "upstream_safety_refusal" : "upstream_failed";
+          if (info.safetyRefusal && tid) {
+            const pollTokenHint = (await maskTokenHint(request.headers)) || "anon";
+            const scopedTaskKey = `${route.alias}:${pollTokenHint}:${tid}`;
+            const linked = await getAsyncTaskDigests(effectiveEnv, runtimeState.taskMediaMap, scopedTaskKey);
+            if (linked) {
+              await suppressMediaHashes(
+                effectiveEnv,
+                memoryImages,
+                runtimeState.suppressedMedia,
+                linked?.shas || [],
+                "async_poll_upstream_safety_refusal",
+                {
+                  memoryLogs,
+                  memoryAllowlist: runtimeState.memoryAllowlist,
+                  promptHashes: linked?.promptHash ? [linked.promptHash] : [],
+                  deleteTaskKey: scopedTaskKey,
+                  taskMap: runtimeState.taskMediaMap,
+                },
+              );
+            }
+          }
           const failVerdict = {
             model: info.model,
-            category: info.status || `http_${upstreamRes.status}`,
+            category: info.safetyRefusal ? "upstream_safety_refusal" : info.status || `http_${upstreamRes.status}`,
+            hardSuppress: Boolean(info.safetyRefusal),
+            suppressMedia: true,
             score: 0,
             provider: "upstream",
             fields: tid ? [`task:${tid}`] : [],
             error: info.errorMsg,
           };
-          const dedupKey = `${url.pathname}|${info.errorMsg}`;
+          const dedupDigestBuf = await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(`${url.pathname}|${info.errorMsg}`),
+          );
+          const dedupKey = Array.from(new Uint8Array(dedupDigestBuf))
+            .slice(0, 12)
+            .map((b) => b.toString(16).padStart(2, "0"))
+            .join("");
           const firstSeen = !runtimeState.seenFailedAlerts.has(dedupKey);
           if (firstSeen) {
             runtimeState.seenFailedAlerts.add(dedupKey);
@@ -1392,18 +1995,22 @@ export function createGuardHandler() {
           await persistAuditEntry({
             request,
             url,
-            env,
+            env: effectiveEnv,
+            adapterMeta,
             memoryLogs,
             memoryImages,
-            decision: "upstream_failed",
+            runtimeState,
+            stats,
+            decision: pollDecision,
             verdict: failVerdict,
             upstreamStatus: upstreamRes.status,
             latencyMs: Date.now() - reqStart,
+            dedupByPath: true,
           });
           if (firstSeen) {
-            await sendFeishuAlertCard(env, runtimeState, {
+            await sendFeishuAlertCard(effectiveEnv, runtimeState, {
               requestUrl: request.url,
-              decision: "upstream_failed",
+              decision: pollDecision,
               verdict: failVerdict,
               pathname: url.pathname,
               profile: "strict_media",
@@ -1414,10 +2021,34 @@ export function createGuardHandler() {
     }
 
     const respHeaders = buildForwardHeaders(upstreamRes.headers, STRIP_UPSTREAM_RESPONSE_HEADERS);
+    respHeaders.set("X-Content-Type-Options", "nosniff");
+    respHeaders.set("Content-Security-Policy", "default-src 'none'; sandbox");
+    const rawUpCt = String(respHeaders.get("content-type") || "").trim();
+    const mimeEssence = rawUpCt.split(";")[0].trim().toLowerCase();
+    const isActiveBrowserDoc =
+      mimeEssence === "text/html" ||
+      mimeEssence === "application/xhtml+xml" ||
+      mimeEssence === "image/svg+xml" ||
+      mimeEssence === "text/xml" ||
+      mimeEssence === "application/xml" ||
+      mimeEssence === "text/javascript" ||
+      mimeEssence === "application/javascript" ||
+      mimeEssence === "application/x-javascript" ||
+      mimeEssence === "text/ecmascript" ||
+      mimeEssence === "application/ecmascript" ||
+      mimeEssence === "text/xsl" ||
+      /(?:html|svg|xhtml|javascript)/i.test(mimeEssence);
+    if (isActiveBrowserDoc) {
+      respHeaders.set("Content-Type", "application/octet-stream");
+      respHeaders.set("Content-Disposition", 'attachment; filename="upstream-payload.bin"');
+    }
     return new Response(upstreamRes.body, {
       status: upstreamRes.status,
       statusText: upstreamRes.statusText,
       headers: respHeaders,
     });
-  };
+  }
+
+  handleRequest.purgeExpired = (env = {}) => purgeExpiredAuditData(env, memoryLogs, memoryImages, runtimeState, stats);
+  return handleRequest;
 }

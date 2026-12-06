@@ -1,13 +1,22 @@
-# Copy to `.dev.vars` for local testing (DO NOT commit real secrets)
+# Copy to `.dev.vars` for local testing or VPS deployment (DO NOT commit real secrets)
 # Choose MODERATION_PROVIDER: gemini_decisions | openrouter_jev | openai_compat
 
 GEMINI_API_KEY=
 OPENROUTER_API_KEY=
 OPENAI_API_KEY=
-GUARD_ADMIN_TOKEN=change-me-random-token
+# Required for /panel & /_guard/* admin APIs: strong random secret (>= 16 chars, e.g. `openssl rand -hex 32`)
+GUARD_ADMIN_TOKEN=
 ALERT_WEBHOOK_URL=
 
-# Privacy-by-default settings (safe requests leave zero plaintext / zero images on disk)
+# Network boundary: set TRUST_PROXY=true ONLY when behind a local loopback reverse proxy (127.0.0.1 / ::1)
+# that strips client headers and injects X-Real-IP; restrict callers via ALLOWED_RELAY_IPS and/or RELAY_SHARED_SECRET
+TRUST_PROXY=false
+ALLOWED_RELAY_IPS=
+RELAY_SHARED_SECRET=
+
+# Privacy-by-default settings (safe requests persist zero plaintext & zero images in RAM or DB;
+# ephemeral non-reversible SHA-256 verdict/turn digests live up to CACHE_ALLOW_TTL_SEC,
+# async media task_id -> SHA-256 links live up to IMAGE_RETENTION_DAYS, and /_guard/stats keeps <= 25 blocked metadata items)
 CHAT_LOG_ALLOWED=false
 MEDIA_LOG_ALLOWED=false
 LOG_RETENTION_DAYS=3
@@ -15,5 +24,7 @@ IMAGE_RETENTION_DAYS=2
 RISK_WATCH_ENABLED=true
 RISK_WATCH_TTL_SEC=1800
 RISK_WATCH_MAX_FOLLOWUPS=15
+# Optional comma-separated exact media bucket hostnames for `media/<uid>/...` attribution
+MEDIA_USER_HOSTS=
 UPSTREAM_BASE_URL=https://api.openai.com
 UPSTREAM_ROUTES_JSON={"openai":"https://api.openai.com","anthropic":"https://api.anthropic.com"}

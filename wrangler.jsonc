@@ -6,6 +6,8 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  // Replace `routes`, `database_id`, `ALLOWED_RELAY_IPS`, and `FEISHU_PANEL_ORIGIN` with your own values before `wrangler deploy`
+  // (or set `"workers_dev": true` and remove `routes` if deploying to a `*.workers.dev` subdomain).
   "workers_dev": false,
   "routes": [
     {
@@ -14,9 +16,9 @@
     }
   ],
   "observability": {
-    "enabled": true,
+    "enabled": false,
     "traces": {
-      "enabled": true
+      "enabled": false
     }
   },
   "d1_databases": [
@@ -26,6 +28,11 @@
       "database_id": "00000000-0000-0000-0000-000000000000"
     }
   ],
+  "triggers": {
+    "crons": [
+      "17 */6 * * *"
+    ]
+  },
   "vars": {
     "UPSTREAM_BASE_URL": "https://api.openai.com",
     "ALLOWED_RELAY_IPS": "203.0.113.10",

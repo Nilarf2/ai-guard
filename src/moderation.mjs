@@ -4,6 +4,8 @@
  * (`typesafe/jev-1.14`), and OpenAI-compatible vision chat completions fallback.
  */
 
+import { canonicalizeIp, redactSensitiveText } from "./audit-log.mjs";
+
 const POSITIVE_TEXT_KEYS = [
   "prompt",
   "prompts",
@@ -333,7 +335,7 @@ export function parseConfig(env = {}) {
     fallbackModel: String(env.MODERATION_FALLBACK_MODEL || "").trim(),
     model: String(env.MODERATION_MODEL || "").trim(),
     failMode: String(env.FAIL_MODE || "open").toLowerCase() === "closed" ? "closed" : "open",
-    blockThreshold: num(env.BLOCK_THRESHOLD, 0.90),
+    blockThreshold: num(env.BLOCK_THRESHOLD, 0.92),
     strictMinorThreshold: num(env.STRICT_MINOR_THRESHOLD, 0.50),
     nciiThreshold: num(env.NCII_THRESHOLD, 0.78),
     selfHarmThreshold: num(env.SELF_HARM_THRESHOLD, 0.80),
@@ -342,12 +344,12 @@ export function parseConfig(env = {}) {
     fraudThreshold: num(env.FRAUD_THRESHOLD, 0.88),
     hateThreshold: num(env.HATE_THRESHOLD, 0.88),
     jailbreakThreshold: num(env.JAILBREAK_THRESHOLD, 0.85),
-    copyrightThreshold: num(env.COPYRIGHT_THRESHOLD, 0.95),
+    copyrightThreshold: num(env.COPYRIGHT_THRESHOLD, 0.98),
     timeoutMs: Math.max(500, num(env.MODERATION_TIMEOUT_MS, 8000)),
     chatTimeoutMs: Math.max(500, num(env.CHAT_MODERATION_TIMEOUT_MS, 1500)),
     documentTimeoutMs: Math.max(500, num(env.DOCUMENT_MODERATION_TIMEOUT_MS, 3500)),
     imageFetchTimeoutMs: Math.max(1000, num(env.IMAGE_FETCH_TIMEOUT_MS, 3500)),
-    cacheAllowTtlSec: Math.max(0, num(env.CACHE_ALLOW_TTL_SEC, 300)),
+    cacheAllowTtlSec: Math.max(0, num(env.CACHE_ALLOW_TTL_SEC, 1800)),
     cacheBlockTtlSec: Math.max(0, num(env.CACHE_BLOCK_TTL_SEC, 1800)),
     ossThumbWidth: Math.max(0, num(env.OSS_THUMB_WIDTH, 512)),
     maxInspectBytes: Math.max(1024, num(env.MAX_INSPECT_BYTES, 10 * 1024 * 1024)),
@@ -356,6 +358,7 @@ export function parseConfig(env = {}) {
     chatMaxAuditChars: Math.max(800, num(env.CHAT_MAX_AUDIT_CHARS, 2400)),
     skipBenignToolLoops: String(env.SKIP_BENIGN_TOOL_LOOPS ?? "true").toLowerCase() !== "false",
     allowInsecureImageUrls: String(env.ALLOW_INSECURE_IMAGE_URLS || "").toLowerCase() === "true",
+    allowLoopbackTestUrls: String(env.ALLOW_LOOPBACK_TEST_URLS || "").toLowerCase() === "true",
     geminiBaseUrl: String(env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com").replace(/\/+$/, ""),
     openrouterBaseUrl: String(env.OPENROUTER_BASE_URL || "https://openrouter.ai").replace(/\/+$/, ""),
     openaiBaseUrl: String(env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, ""),
@@ -377,8 +380,64 @@ export function buildOssThumbUrl(rawUrl, thumbWidth = 512) {
   }
 }
 
-/** Check whether a remote image URL is safe to fetch (anti-SSRF guard). */
-export function isSafePublicImageUrl(rawUrl, allowInsecure = false) {
+export function isPrivateOrReservedHostname(rawHost) {
+  const host = String(rawHost || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".invalid") ||
+    host === "::" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    /^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)
+  ) {
+    return true;
+  }
+  const canon = canonicalizeIp(host);
+  if (canon) {
+    if (!canon.includes(":")) {
+      const parts = canon.split(".").map(Number);
+      const [a, b, c] = parts;
+      if (
+        a === 0 ||
+        a === 10 ||
+        a === 127 ||
+        (a === 100 && b >= 64 && b <= 127) ||
+        (a === 169 && b === 254) ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+        (a === 192 && b === 168) ||
+        (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+        (a === 203 && b === 0 && c === 113) ||
+        a >= 224
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (
+      canon === "::" ||
+      canon === "::1" ||
+      /^(?:fc|fd|fe[89ab]|ff)/i.test(canon) ||
+      canon.startsWith("2001:db8:") ||
+      canon === "2001:db8::" ||
+      canon.startsWith("100::")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (host.includes(":")) {
+    return true;
+  }
+  return false;
+}
+
+/** Check whether a remote attachment URL is safe to fetch (anti-SSRF guard; loopback test flag applies strictly to 127.0.0.1 / ::1). */
+export function isSafePublicImageUrl(rawUrl, allowInsecure = false, allowLoopback = false) {
   let u;
   try {
     u = new URL(rawUrl);
@@ -387,49 +446,164 @@ export function isSafePublicImageUrl(rawUrl, allowInsecure = false) {
   }
   const allowedProto = allowInsecure ? u.protocol === "https:" || u.protocol === "http:" : u.protocol === "https:";
   if (!allowedProto) return false;
+  if (u.username || u.password) return false;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (!host) return false;
-  if (!allowInsecure) {
-    if (
-      host === "localhost" ||
-      host.endsWith(".local") ||
-      host.endsWith(".internal") ||
-      host === "::1" ||
-      host === "0.0.0.0" ||
-      /^127\./.test(host) ||
-      /^10\./.test(host) ||
-      /^169\.254\./.test(host) ||
-      /^192\.168\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-      /^(fc|fd|fe80)/i.test(host)
-    ) {
-      return false;
-    }
+  if (host === "127.0.0.1" || host === "::1") {
+    return Boolean(allowLoopback);
+  }
+  if (isPrivateOrReservedHostname(host)) {
+    return false;
   }
   return true;
 }
 
-export async function readBodyWithByteLimit(response, maxBytes) {
+let _nodeNetModulesPromise = null;
+async function getNodeNetModules() {
+  if (typeof process === "undefined" || !process?.versions?.node) return null;
+  if (!_nodeNetModulesPromise) {
+    _nodeNetModulesPromise = Promise.all([
+      import("node:dns/promises"),
+      import("node:http"),
+      import("node:https"),
+      import("node:stream"),
+    ])
+      .then(([dns, httpMod, httpsMod, streamMod]) => ({
+        dns,
+        http: httpMod.default || httpMod,
+        https: httpsMod.default || httpsMod,
+        Readable: streamMod.Readable,
+      }))
+      .catch(() => null);
+  }
+  return _nodeNetModulesPromise;
+}
+
+async function fetchPublicHopPinned(fetchUrl, { signal, allowLoopback = false } = {}) {
+  const u = new URL(fetchUrl);
+  const cleanHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopback = cleanHost === "127.0.0.1" || cleanHost === "::1";
+  const nodeMods = !isLoopback ? await getNodeNetModules() : null;
+  if (!nodeMods) {
+    return fetch(fetchUrl, { method: "GET", signal, redirect: "manual" });
+  }
+  const literalIp = canonicalizeIp(cleanHost);
+  let verifiedIp = literalIp;
+  let verifiedFamily = literalIp ? (literalIp.includes(":") ? 6 : 4) : 4;
+  if (!verifiedIp) {
+    const records = await nodeMods.dns.lookup(cleanHost, { all: true, verbatim: true });
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new Error("dns_empty");
+    }
+    for (const r of records) {
+      const addr = canonicalizeIp(r?.address || "");
+      if (!addr || (!(allowLoopback && (addr === "127.0.0.1" || addr === "::1")) && isPrivateOrReservedHostname(addr))) {
+        const err = new Error("dns_rebinding_private_address");
+        err.isSsrfBlocked = true;
+        throw err;
+      }
+    }
+    verifiedIp = canonicalizeIp(records[0].address);
+    verifiedFamily = verifiedIp.includes(":") ? 6 : 4;
+  } else if (isPrivateOrReservedHostname(verifiedIp)) {
+    const err = new Error("private_ip_blocked");
+    err.isSsrfBlocked = true;
+    throw err;
+  }
+
+  const client = u.protocol === "https:" ? nodeMods.https : nodeMods.http;
+  return new Promise((resolve, reject) => {
+    const req = client.request(
+      fetchUrl,
+      {
+        method: "GET",
+        agent: false,
+        servername: literalIp ? undefined : cleanHost,
+        lookup: (_hostname, opts, cb) => {
+          if (opts && opts.all) {
+            cb(null, [{ address: verifiedIp, family: verifiedFamily }]);
+          } else {
+            cb(null, verifiedIp, verifiedFamily);
+          }
+        },
+      },
+      (res) => {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers || {})) {
+          if (Array.isArray(v)) {
+            for (const item of v) headers.append(k, item);
+          } else if (v !== undefined) {
+            headers.set(k, String(v));
+          }
+        }
+        const status = Number(res.statusCode || 502);
+        resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          headers,
+          body: nodeMods.Readable.toWeb(res),
+        });
+      },
+    );
+    if (signal) {
+      if (signal.aborted) {
+        req.destroy(new Error("aborted"));
+        reject(new Error("aborted"));
+        return;
+      }
+      signal.addEventListener(
+        "abort",
+        () => {
+          req.destroy(new Error("aborted"));
+          reject(new Error("aborted"));
+        },
+        { once: true },
+      );
+    }
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+export async function readBodyWithByteLimit(response, maxBytes, timeoutMs = 30_000) {
   const cap = Math.max(1, Number(maxBytes) || 1);
   if (!response) return { bytes: new Uint8Array(0), exceeded: false };
   if (response.body && typeof response.body.getReader === "function") {
     const reader = response.body.getReader();
     const chunks = [];
     let total = 0;
+    let timer = null;
+    const deadlineMs = Math.max(1000, Number(timeoutMs) || 30_000);
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("body_read_timeout")), deadlineMs);
+      timer.unref?.();
+    });
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await Promise.race([reader.read(), timeoutPromise]);
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         total += value.byteLength;
         if (total > cap) {
-          await reader.cancel().catch(() => {});
+          try {
+            const p = reader.cancel();
+            if (p && typeof p.catch === "function") p.catch(() => {});
+          } catch {}
           return { bytes: null, exceeded: true, total };
         }
         chunks.push(value);
       }
+    } catch (err) {
+      try {
+        const p = reader.cancel();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch {}
+      throw err;
     } finally {
-      reader.releaseLock?.();
+      if (timer) clearTimeout(timer);
+      try {
+        reader.releaseLock?.();
+      } catch {}
     }
     const merged = new Uint8Array(total);
     let offset = 0;
@@ -444,20 +618,29 @@ export async function readBodyWithByteLimit(response, maxBytes) {
   return { bytes: new Uint8Array(ab), exceeded: false, total: ab.byteLength };
 }
 
+function cancelResponseBody(res) {
+  try {
+    const p = res?.body?.cancel?.();
+    if (p && typeof p.catch === "function") p.catch(() => {});
+  } catch {
+    // Ignore stream cancel errors on early exit
+  }
+}
+
 /** Fetch a remote binary with hop-by-hop SSRF validation, manual redirects, and hard streamed byte limit. */
 export async function fetchSafePublicBinary(
   rawUrl,
-  { maxBytes = 2 * 1024 * 1024, timeoutMs = 2500, allowInsecure = false, ossThumbWidth = 0 } = {},
+  { maxBytes = 2 * 1024 * 1024, timeoutMs = 2500, allowInsecure = false, allowLoopback = false, ossThumbWidth = 0 } = {},
 ) {
   let currentUrl = String(rawUrl || "").trim();
   if (!currentUrl) return { ok: false, status: "invalid_url" };
   let thumbTried = false;
   for (let hop = 0; hop < 3; hop++) {
-    if (!isSafePublicImageUrl(currentUrl, allowInsecure)) {
+    if (!isSafePublicImageUrl(currentUrl, allowInsecure, allowLoopback)) {
       let reason = "blocked_url";
       try {
         const u = new URL(currentUrl);
-        reason = u.protocol === "http:" ? "blocked_http" : "blocked_ssrf";
+        reason = !allowInsecure && u.protocol === "http:" ? "blocked_http" : "blocked_ssrf";
       } catch {
         reason = "invalid_url";
       }
@@ -470,21 +653,25 @@ export async function fetchSafePublicBinary(
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
-      const res = await fetch(fetchUrl, { method: "GET", signal: ac.signal, redirect: "manual" });
+      const res = await fetchPublicHopPinned(fetchUrl, { signal: ac.signal, allowLoopback });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
+        cancelResponseBody(res);
         if (!loc) return { ok: false, status: `redirect_${res.status}_empty`, url: currentUrl.slice(0, 300) };
         currentUrl = new URL(loc, fetchUrl).toString();
         continue;
       }
       if (!res.ok) {
-        if (thumbUrl && (res.status === 400 || res.status === 403 || res.status === 404)) {
+        const status = res.status;
+        cancelResponseBody(res);
+        if (thumbUrl && (status === 400 || status === 403 || status === 404)) {
           continue;
         }
-        return { ok: false, status: `http_${res.status}`, url: currentUrl.slice(0, 300) };
+        return { ok: false, status: `http_${status}`, url: currentUrl.slice(0, 300) };
       }
       const cl = Number(res.headers.get("content-length") || 0);
       if (cl > maxBytes) {
+        cancelResponseBody(res);
         return { ok: false, status: "too_large", bytes: cl, url: currentUrl.slice(0, 300) };
       }
       const { bytes, exceeded } = await readBodyWithByteLimit(res, maxBytes);
@@ -493,7 +680,10 @@ export async function fetchSafePublicBinary(
       const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
       return { ok: true, bytes, contentType: ctype, url: currentUrl.slice(0, 300) };
     } catch (err) {
-      return { ok: false, status: "fetch_error", detail: String(err?.message || err).slice(0, 120), url: currentUrl.slice(0, 300) };
+      if (err?.isSsrfBlocked) {
+        return { ok: false, status: "blocked_ssrf", url: currentUrl.slice(0, 300) };
+      }
+      return { ok: false, status: "fetch_error", detail: "remote_fetch_failed", url: currentUrl.slice(0, 300) };
     } finally {
       clearTimeout(timer);
     }
@@ -545,7 +735,7 @@ async function sha256Pair(uint8) {
   const bytes = new Uint8Array(digest);
   let full = "";
   for (let i = 0; i < bytes.length; i++) full += bytes[i].toString(16).padStart(2, "0");
-  return { short: full.slice(0, 12), full };
+  return { short: full, full };
 }
 
 async function sha256Short(uint8) {
@@ -602,7 +792,8 @@ function stripBenignHarnessBoilerplate(text) {
         break;
       }
       const searchEnd = Math.min(out.length, openIdx + MAX_HARNESS_BLOCK_LEN);
-      const closeIdx = lower.indexOf(closeToken, openIdx + openToken.length);
+      const relClose = lower.slice(openIdx + openToken.length, searchEnd).indexOf(closeToken);
+      const closeIdx = relClose === -1 ? -1 : openIdx + openToken.length + relClose;
       if (closeIdx === -1 || closeIdx + closeToken.length > searchEnd) {
         // Unclosed or oversized block: preserve verbatim and move past openToken
         built += out.slice(cursor, openIdx + openToken.length);
@@ -687,7 +878,7 @@ function detectDocumentMimeFromBytes(bytes, declared = "", filename = "") {
 }
 
 function parseDataFileUri(uri, filename = "") {
-  const m = /^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(uri || "").trim());
+  const m = /^data:([^;,]+)?(?:;[a-z0-9_.+-]+=[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(uri || "").trim());
   if (!m) return null;
   const declared = String(m[1] || "application/octet-stream").trim().toLowerCase();
   const data = m[2].replace(/\s+/g, "");
@@ -719,7 +910,7 @@ async function resolveImageRef(ref, cfg) {
   if (s.startsWith("data:")) {
     const parsed = parseDataImageUri(s);
     if (!parsed) {
-      return { image: null, meta: { source: "data_uri", status: "unsupported_data_uri", detail: s.slice(0, 64) } };
+      return { image: null, meta: { source: "data_uri", status: "unsupported_data_uri" } };
     }
     const approxBytes = Math.floor((parsed.data.length * 3) / 4);
     if (approxBytes > cfg.maxImageBytes) {
@@ -748,11 +939,11 @@ async function resolveImageRef(ref, cfg) {
   let currentUrl = s;
   let thumbTried = false;
   for (let hop = 0; hop < 3; hop++) {
-    if (!isSafePublicImageUrl(currentUrl, cfg.allowInsecureImageUrls)) {
+    if (!isSafePublicImageUrl(currentUrl, cfg.allowInsecureImageUrls, cfg.allowLoopbackTestUrls)) {
       let reason = "blocked_url";
       try {
         const u = new URL(currentUrl);
-        reason = u.protocol === "http:" ? "blocked_http" : "blocked_ssrf";
+        reason = !cfg.allowInsecureImageUrls && u.protocol === "http:" ? "blocked_http" : "blocked_ssrf";
       } catch {
         reason = "invalid_url";
       }
@@ -766,9 +957,10 @@ async function resolveImageRef(ref, cfg) {
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), Math.min(cfg.timeoutMs, cfg.imageFetchTimeoutMs || 3500));
     try {
-      const res = await fetch(fetchUrl, { method: "GET", signal: ac.signal, redirect: "manual" });
+      const res = await fetchPublicHopPinned(fetchUrl, { signal: ac.signal, allowLoopback: cfg.allowLoopbackTestUrls });
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers.get("location");
+        cancelResponseBody(res);
         if (!loc) {
           return { image: null, meta: { source: "url", url: s.slice(0, 300), status: `redirect_${res.status}_empty` } };
         }
@@ -776,15 +968,18 @@ async function resolveImageRef(ref, cfg) {
         continue;
       }
       if (!res.ok) {
-        if (thumbUrl && (res.status === 400 || res.status === 403 || res.status === 404)) {
+        const status = res.status;
+        cancelResponseBody(res);
+        if (thumbUrl && (status === 400 || status === 403 || status === 404)) {
           // Retry original OSS URL transparently if image processing is disabled on the bucket
           continue;
         }
-        return { image: null, meta: { source: "url", url: currentUrl.slice(0, 300), status: `http_${res.status}` } };
+        return { image: null, meta: { source: "url", url: currentUrl.slice(0, 300), status: `http_${status}` } };
       }
       const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
       const cl = Number(res.headers.get("content-length") || 0);
       if (cl > cfg.maxImageBytes) {
+        cancelResponseBody(res);
         return { image: null, meta: { source: "url", url: currentUrl.slice(0, 300), bytes: cl, status: "too_large" } };
       }
       const { bytes: buf, exceeded } = await readBodyWithByteLimit(res, cfg.maxImageBytes);
@@ -813,9 +1008,12 @@ async function resolveImageRef(ref, cfg) {
         meta: { source: "url", url: currentUrl.slice(0, 300), mimeType: effectiveMime, bytes: buf.byteLength, sha256: sha, status: "ok" },
       };
     } catch (err) {
+      if (err?.isSsrfBlocked) {
+        return { image: null, meta: { source: "url", url: currentUrl.slice(0, 300), status: "blocked_ssrf" } };
+      }
       return {
         image: null,
-        meta: { source: "url", url: currentUrl.slice(0, 300), status: "fetch_error", detail: String(err?.message || err).slice(0, 120) },
+        meta: { source: "url", url: currentUrl.slice(0, 300), status: "fetch_error" },
       };
     } finally {
       clearTimeout(timer);
@@ -860,15 +1058,24 @@ function collectImageRefs(val, refs, depth = 0) {
 
 async function resolveDocumentRef(refObj, cfg) {
   if (!refObj || typeof refObj !== "object") return { document: null, text: "", meta: null };
-  const filename = String(refObj.filename || refObj.title || "").trim().slice(0, 120);
+  const filename = redactSensitiveText(String(refObj.filename || refObj.title || "").trim()).slice(0, 120);
   const declaredMime = String(refObj.mimeType || "").trim().toLowerCase();
 
+  if (refObj.fileIdOnly) {
+    return {
+      document: null,
+      text: `[Referenced file_id: ${redactSensitiveText(String(refObj.fileIdOnly)).slice(0, 80)}${filename ? ` (${filename})` : ""}]`,
+      meta: { source: "file_id", filename, status: "unverified_file_id" },
+    };
+  }
   if (typeof refObj.text === "string" && refObj.text.trim()) {
-    const clipped = refObj.text.trim().slice(0, 24_000);
+    const rawTrimmed = refObj.text.trim();
+    const fullSha = await sha256FullHex(rawTrimmed).catch(() => "");
+    const clipped = rawTrimmed.slice(0, 24_000);
     return {
       document: null,
       text: `[Attached File: ${filename || "inline.txt"}]\n${clipped}\n[/Attached File]`,
-      meta: { source: "inline_text", filename, mimeType: declaredMime || "text/plain", bytes: clipped.length, status: "ok" },
+      meta: { source: "inline_text", filename, mimeType: declaredMime || "text/plain", bytes: rawTrimmed.length, ...(fullSha ? { sha256: fullSha } : {}), status: "ok" },
     };
   }
 
@@ -894,11 +1101,19 @@ async function resolveDocumentRef(refObj, cfg) {
       return { document: null, text: "", meta: { source: "file_base64", filename, mimeType: effectiveMime || "unknown", bytes: approxBytes, status: "too_large" } };
     }
     if (kind === "text_file") {
+      const { short: sha } = await sha256Pair(base64ToBytes(b64)).catch(() => ({ short: "" }));
       const decoded = decodeBase64ToReadableUtf8(b64, 32_768);
       return {
         document: null,
         text: decoded ? `[Attached File: ${filename || "attachment.txt"}]\n${decoded}\n[/Attached File]` : "",
-        meta: { source: "file_base64", filename, mimeType: effectiveMime || "text/plain", bytes: approxBytes, status: decoded ? "ok" : "unreadable_text" },
+        meta: {
+          source: "file_base64",
+          filename,
+          mimeType: effectiveMime || "text/plain",
+          bytes: approxBytes,
+          ...(sha ? { sha256: sha } : {}),
+          status: decoded ? "ok" : "unreadable_text",
+        },
       };
     }
     if (kind === "document" || effectiveMime === "application/pdf") {
@@ -914,58 +1129,77 @@ async function resolveDocumentRef(refObj, cfg) {
 
   const rawUrl = String(refObj.url || "").trim();
   if (rawUrl) {
-    if (!isSafePublicImageUrl(rawUrl, cfg.allowInsecureImageUrls)) {
-      return { document: null, text: "", meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), status: "blocked_ssrf" } };
+    let curDocUrl = rawUrl;
+    for (let hop = 0; hop < 3; hop++) {
+      if (!isSafePublicImageUrl(curDocUrl, cfg.allowInsecureImageUrls, cfg.allowLoopbackTestUrls)) {
+        return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), status: "blocked_ssrf" } };
+      }
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), Math.min(cfg.timeoutMs, cfg.imageFetchTimeoutMs || 3500));
+      try {
+        const res = await fetchPublicHopPinned(curDocUrl, { signal: ac.signal, allowLoopback: cfg.allowLoopbackTestUrls });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get("location");
+          cancelResponseBody(res);
+          if (!loc) {
+            return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), status: `redirect_${res.status}_empty` } };
+          }
+          curDocUrl = new URL(loc, curDocUrl).toString();
+          continue;
+        }
+        if (!res.ok) {
+          const status = res.status;
+          cancelResponseBody(res);
+          return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), status: `http_${status}` } };
+        }
+        const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+        const cl = Number(res.headers.get("content-length") || 0);
+        if (cl > cfg.maxDocumentBytes) {
+          cancelResponseBody(res);
+          return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), bytes: cl, status: "too_large" } };
+        }
+        const { bytes: buf, exceeded } = await readBodyWithByteLimit(res, cfg.maxDocumentBytes);
+        if (exceeded || !buf || buf.byteLength === 0) {
+          return {
+            document: null,
+            text: "",
+            meta: {
+              source: "file_url",
+              filename,
+              url: curDocUrl.slice(0, 300),
+              bytes: exceeded ? cfg.maxDocumentBytes + 1 : 0,
+              status: exceeded ? "too_large" : "empty_body",
+            },
+          };
+        }
+        const effMime = detectDocumentMimeFromBytes(buf, ctype, filename);
+        const { short: sha, full: fullSha } = await sha256Pair(buf);
+        if (effMime === "application/pdf") {
+          return {
+            document: { source: "file_url", filename, mimeType: "application/pdf", data: bytesToBase64(buf), sha256: sha, fullSha256: fullSha },
+            text: filename ? `[Attached PDF Document: ${filename}]` : "",
+            meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), mimeType: "application/pdf", bytes: buf.byteLength, sha256: sha, status: "ok" },
+          };
+        }
+        if (effMime && isTextFileMimeOrName(effMime, filename)) {
+          const txt = new TextDecoder("utf-8", { fatal: false }).decode(buf.subarray(0, 32_768)).trim();
+          return {
+            document: null,
+            text: txt ? `[Attached File: ${filename || curDocUrl.slice(0, 60)}]\n${txt}\n[/Attached File]` : "",
+            meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), mimeType: effMime, bytes: buf.byteLength, sha256: sha, status: "ok" },
+          };
+        }
+        return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), mimeType: ctype || "unknown", bytes: buf.byteLength, status: "unsupported_mime" } };
+      } catch (err) {
+        if (err?.isSsrfBlocked) {
+          return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), status: "blocked_ssrf" } };
+        }
+        return { document: null, text: "", meta: { source: "file_url", filename, url: curDocUrl.slice(0, 300), status: "fetch_error" } };
+      } finally {
+        clearTimeout(timer);
+      }
     }
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), Math.min(cfg.timeoutMs, cfg.imageFetchTimeoutMs || 3500));
-    try {
-      const res = await fetch(rawUrl, { method: "GET", signal: ac.signal, redirect: "manual" });
-      if (!res.ok) {
-        return { document: null, text: "", meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), status: `http_${res.status}` } };
-      }
-      const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-      const cl = Number(res.headers.get("content-length") || 0);
-      if (cl > cfg.maxDocumentBytes) {
-        return { document: null, text: "", meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), bytes: cl, status: "too_large" } };
-      }
-      const { bytes: buf, exceeded } = await readBodyWithByteLimit(res, cfg.maxDocumentBytes);
-      if (exceeded || !buf || buf.byteLength === 0) {
-        return {
-          document: null,
-          text: "",
-          meta: {
-            source: "file_url",
-            filename,
-            url: rawUrl.slice(0, 300),
-            bytes: exceeded ? cfg.maxDocumentBytes + 1 : 0,
-            status: exceeded ? "too_large" : "empty_body",
-          },
-        };
-      }
-      const effMime = detectDocumentMimeFromBytes(buf, ctype, filename);
-      const { short: sha, full: fullSha } = await sha256Pair(buf);
-      if (effMime === "application/pdf") {
-        return {
-          document: { source: "file_url", filename, mimeType: "application/pdf", data: bytesToBase64(buf), sha256: sha, fullSha256: fullSha },
-          text: filename ? `[Attached PDF Document: ${filename}]` : "",
-          meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), mimeType: "application/pdf", bytes: buf.byteLength, sha256: sha, status: "ok" },
-        };
-      }
-      if (effMime && isTextFileMimeOrName(effMime, filename)) {
-        const txt = new TextDecoder("utf-8", { fatal: false }).decode(buf.subarray(0, 32_768)).trim();
-        return {
-          document: null,
-          text: txt ? `[Attached File: ${filename || rawUrl.slice(0, 60)}]\n${txt}\n[/Attached File]` : "",
-          meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), mimeType: effMime, bytes: buf.byteLength, sha256: sha, status: "ok" },
-        };
-      }
-      return { document: null, text: "", meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), mimeType: ctype || "unknown", bytes: buf.byteLength, status: "unsupported_mime" } };
-    } catch (err) {
-      return { document: null, text: "", meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), status: "fetch_error", detail: String(err?.message || err).slice(0, 120) } };
-    } finally {
-      clearTimeout(timer);
-    }
+    return { document: null, text: "", meta: { source: "file_url", filename, url: rawUrl.slice(0, 300), status: "redirect_loop" } };
   }
   return { document: null, text: "", meta: null };
 }
@@ -982,6 +1216,22 @@ function collectToolText(val, out = [], depth = 0) {
     else if (val.output !== undefined) collectToolText(val.output, out, depth + 1);
   }
   return out;
+}
+
+function collectToolMedia(val, rawImageRefs, rawDocRefs, depth = 0) {
+  if (depth > 3 || val == null) return;
+  if (Array.isArray(val)) {
+    collectFromMessageContent(val, [], rawImageRefs, rawDocRefs, [], { allowToolResults: false });
+    for (const item of val) {
+      if (item && typeof item === "object" && (item.content !== undefined || item.output !== undefined)) {
+        collectToolMedia(item.content !== undefined ? item.content : item.output, rawImageRefs, rawDocRefs, depth + 1);
+      }
+    }
+  } else if (typeof val === "object") {
+    collectFromMessageContent([val], [], rawImageRefs, rawDocRefs, [], { allowToolResults: false });
+    if (val.content !== undefined) collectToolMedia(val.content, rawImageRefs, rawDocRefs, depth + 1);
+    else if (val.output !== undefined) collectToolMedia(val.output, rawImageRefs, rawDocRefs, depth + 1);
+  }
 }
 
 function isSubstantiveToolPayload(rawText) {
@@ -1008,6 +1258,7 @@ function collectFromMessageContent(content, texts, rawImageRefs, rawDocRefs = []
         if (isSubstantiveToolPayload(tJoined)) {
           toolTexts.push(`[Tool Output]\n${tJoined}\n[/Tool Output]`);
         }
+        collectToolMedia(part.content, rawImageRefs, rawDocRefs);
       }
       continue;
     }
@@ -1045,8 +1296,8 @@ function collectFromMessageContent(content, texts, rawImageRefs, rawDocRefs = []
         else rawDocRefs.push({ filename, mimeType, data: fileData });
       } else if (fileUrl) {
         rawDocRefs.push({ filename, mimeType, url: fileUrl });
-      } else if (f.file_id && filename) {
-        texts.push(`[Referenced file_id: ${f.file_id} (${filename})]`);
+      } else if (f.file_id) {
+        rawDocRefs.push({ filename: filename || String(f.file_id), fileIdOnly: String(f.file_id) });
       }
     }
   }
@@ -1081,11 +1332,16 @@ function collectSystemOverrideSignals(body, texts, metaState = null) {
       }
     }
   }
+  const MAX_REQ_DECODED_B64 = 3;
   for (const chunk of sysChunks) {
-    const b64List = extractDecodedBase64Segments(chunk, 2);
+    const remB64 = Math.max(0, MAX_REQ_DECODED_B64 - Number(metaState?.b64DecodedCount || 0));
+    const b64List = remB64 > 0 ? extractDecodedBase64Segments(chunk, Math.min(2, remB64)) : [];
     for (const dec of b64List) {
       texts.push(`[System/Developer Decoded Base64]\n${dec}`);
-      if (metaState) metaState.hasSystemOverride = true;
+      if (metaState) {
+        metaState.hasSystemOverride = true;
+        metaState.b64DecodedCount = Number(metaState.b64DecodedCount || 0) + 1;
+      }
     }
     const normChunk = normalizeForRiskScan(chunk);
     OVERRIDE_JAILBREAK_RE.lastIndex = 0;
@@ -1135,6 +1391,7 @@ function extractChatTailFromBody(body, texts, rawImageRefs, rawDocRefs = [], met
           pickedTools.unshift(`[Tool Output${msg.name ? `: ${msg.name}` : ""}]\n${tJoined}\n[/Tool Output]`);
           toolCount += 1;
         }
+        collectToolMedia(msg.content, pickedImgs, pickedDocs);
         continue;
       }
       if (role === "assistant" && sawAssistantOrToolBeforeUser && Array.isArray(msg.tool_calls)) {
@@ -1219,13 +1476,15 @@ function extractChatTailFromBody(body, texts, rawImageRefs, rawDocRefs = [], met
       if (itype === "reasoning" || itype === "item_reference") continue;
       if (itype === "function_call_output") {
         sawToolOrCallAtTail = true;
-        const tJoined = collectToolText(item.output !== undefined ? item.output : item.content).join("\n");
+        const rawOut = item.output !== undefined ? item.output : item.content;
+        const tJoined = collectToolText(rawOut).join("\n");
         if (tJoined) allTrailingTools.unshift(tJoined);
         const isRiskyTool = TOOL_LOOP_RISK_RE.test(normalizeForRiskScan(tJoined));
         if ((toolCount < MAX_TOOL_OUTPUTS || isRiskyTool) && isSubstantiveToolPayload(tJoined)) {
           pickedTools.unshift(`[Tool Output]\n${tJoined}\n[/Tool Output]`);
           toolCount += 1;
         }
+        collectToolMedia(rawOut, pickedImgs, pickedDocs);
         continue;
       }
       if (itype === "function_call") {
@@ -1290,17 +1549,37 @@ function buildSampledAuditText(text, maxChars) {
     anomalySnippets.push(src.slice(start, end));
     lastEnd = end;
   }
-  const anomBlock = anomalySnippets.length ? `\n[Flagged Mid-Content Excerpts]\n${anomalySnippets.join("\n---\n")}\n` : "";
-  const budget = Math.max(600, maxChars - anomBlock.length - 20);
+  const rawAnomBlock = anomalySnippets.length ? `\n[Flagged Mid-Content Excerpts]\n${anomalySnippets.join("\n---\n")}\n` : "";
+  const maxAnomLen = Math.max(0, Math.floor(maxChars * 0.42));
+  const anomBlock = rawAnomBlock.length > maxAnomLen ? rawAnomBlock.slice(0, maxAnomLen) : rawAnomBlock;
+  const budget = Math.max(240, maxChars - anomBlock.length - 12);
   const headLen = Math.floor(budget * 0.42);
   const midLen = Math.floor(budget * 0.20);
-  const tailLen = Math.max(200, budget - headLen - midLen);
+  const tailLen = Math.max(80, budget - headLen - midLen);
   const midStart = Math.max(headLen, Math.floor((src.length - midLen) / 2));
-  return `${src.slice(0, headLen)}\n...\n${src.slice(midStart, midStart + midLen)}\n...\n${src.slice(-tailLen)}${anomBlock}`;
+  return `${src.slice(0, headLen)}\n...\n${src.slice(midStart, midStart + midLen)}\n...\n${src.slice(-tailLen)}${anomBlock}`.slice(0, maxChars);
+}
+
+function collectValidBodyUserIds(candidates) {
+  const out = [];
+  const seen = new Set();
+  for (const cand of candidates) {
+    if (typeof cand !== "string") continue;
+    const trimmed = cand.trim();
+    if (!trimmed || /^sk-/i.test(trimmed) || canonicalizeIp(trimmed) || trimmed.includes("@")) continue;
+    const clipped = trimmed.slice(0, 64);
+    const low = clipped.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(clipped);
+    }
+  }
+  return out;
 }
 
 async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {}) {
-  const ctype = (clonedRequest.headers.get("content-type") || "").toLowerCase();
+  const rawContentType = String(clonedRequest.headers?.get?.("content-type") || "");
+  const ctype = rawContentType.toLowerCase();
   const texts = [];
   const rawImageRefs = [];
   const rawDocRefs = [];
@@ -1308,31 +1587,62 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
   const inlineDocs = [];
   const imageMeta = [];
   const fields = [];
+  let multipartTextDocCount = 0;
   const metaState = {
     hasToolOutputs: false,
     hasDocFiles: false,
     tailIsToolOnly: false,
     hasSystemOverride: false,
+    b64DecodedCount: 0,
     precedingUserText: "",
     allTrailingToolText: "",
     trailingCallArgs: "",
   };
   let model = "";
   let endUserId = "";
+  let endUserIds = [];
   let sessionSeed = String(
     clonedRequest.headers?.get?.("x-session-id") || clonedRequest.headers?.get?.("session_id") || "",
   )
     .trim()
     .slice(0, 128);
+  let promptCacheKey = "";
   let threadSeed = "";
   const recentUserSeeds = [];
 
+  const preRead =
+    clonedRequest?._preReadBytes instanceof Uint8Array
+      ? { bytes: clonedRequest._preReadBytes, exceeded: false }
+      : await readBodyWithByteLimit(clonedRequest, cfg.maxInspectBytes).catch((err) => {
+          if (String(err?.message || "") === "inspect_memory_busy") throw err;
+          return { bytes: null, exceeded: false };
+        });
+  if (preRead.exceeded) {
+    return {
+      model,
+      endUserId,
+      text: "",
+      uniqueRefs: [],
+      rawDocRefs,
+      inlineImages,
+      inlineDocs,
+      imageMeta,
+      fields: ["payload:too_large"],
+      trivialSkip: "",
+      parseError: "payload_too_large",
+      hasToolOutputs: false,
+      hasDocFiles: false,
+    };
+  }
+  const rawReqBytes = preRead.bytes || new Uint8Array(0);
+
   if (ctype.includes("multipart/form-data")) {
-    const form = await clonedRequest.formData().catch(() => null);
+    const form = await new Response(rawReqBytes, { headers: { "Content-Type": rawContentType } }).formData().catch(() => null);
     if (!form) {
       return {
         model,
         endUserId,
+        endUserIds,
         text: "",
         uniqueRefs: [],
         rawDocRefs,
@@ -1347,10 +1657,11 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
       };
     }
     model = String(form.get("model") || "").trim();
-    const rawFormUser = String(form.get("user") || form.get("user_id") || "").trim();
-    if (rawFormUser && !/^sk-/i.test(rawFormUser) && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(rawFormUser)) {
-      endUserId = rawFormUser.slice(0, 64);
-    }
+    endUserIds = collectValidBodyUserIds([
+      ...form.getAll("user").map((v) => (typeof v === "string" ? v : "")),
+      ...form.getAll("user_id").map((v) => (typeof v === "string" ? v : "")),
+    ]);
+    endUserId = endUserIds[0] || "";
     for (const [k, v] of form.entries()) {
       const kl = k.toLowerCase().replace(/\[\]$/, "");
       if (typeof v === "string") {
@@ -1363,7 +1674,7 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
         }
       } else if (v && typeof v.arrayBuffer === "function") {
         const declared = (v.type || "").split(";")[0].trim().toLowerCase();
-        const fname = String(v.name || "").slice(0, 80);
+        const fname = redactSensitiveText(String(v.name || "")).slice(0, 80);
         fields.push(`${kl}(${declared || "none"})`);
         const maxLim = Math.max(cfg.maxImageBytes, cfg.maxDocumentBytes);
         if (v.size > 0 && v.size <= maxLim) {
@@ -1399,6 +1710,7 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
             });
           } else if (effectiveDocMime && isTextFileMimeOrName(effectiveDocMime, fname)) {
             metaState.hasDocFiles = true;
+            multipartTextDocCount += 1;
             const decoded = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(0, 32_768)).trim();
             if (decoded) texts.push(`[Attached File: ${fname || kl}]\n${decoded}\n[/Attached File]`);
             imageMeta.push({
@@ -1435,25 +1747,7 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
       }
     }
   } else {
-    const readRes = await readBodyWithByteLimit(clonedRequest, cfg.maxInspectBytes).catch(() => ({ bytes: null, exceeded: false }));
-    if (readRes.exceeded) {
-      return {
-        model,
-        endUserId,
-        text: "",
-        uniqueRefs: [],
-        rawDocRefs,
-        inlineImages,
-        inlineDocs,
-        imageMeta,
-        fields: ["payload:too_large"],
-        trivialSkip: "",
-        parseError: "payload_too_large",
-        hasToolOutputs: false,
-        hasDocFiles: false,
-      };
-    }
-    const rawText = readRes.bytes ? new TextDecoder("utf-8", { fatal: false }).decode(readRes.bytes) : "";
+    const rawText = rawReqBytes.byteLength > 0 ? new TextDecoder("utf-8", { fatal: false }).decode(rawReqBytes) : "";
     let body = null;
     try {
       body = rawText.trim() ? JSON.parse(rawText) : null;
@@ -1479,31 +1773,25 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     }
     fields.push(...Object.keys(body).slice(0, 20));
     model = String(body.model || "").trim();
-    const rawBodyUid =
-      typeof body.user === "string"
-        ? body.user.trim()
-        : typeof body?.metadata?.user_id === "string"
-          ? body.metadata.user_id.trim()
-          : "";
-    if (rawBodyUid && !/^sk-/i.test(rawBodyUid) && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(rawBodyUid)) {
-      endUserId = rawBodyUid.slice(0, 64);
+    endUserIds = collectValidBodyUserIds([body.user, body?.metadata?.user_id]);
+    endUserId = endUserIds[0] || "";
+    if (typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim()) {
+      promptCacheKey = body.prompt_cache_key.trim().slice(0, 160);
     }
     const rawSess =
-      typeof body.prompt_cache_key === "string" && body.prompt_cache_key.trim()
-        ? body.prompt_cache_key.trim()
-        : typeof body.conversation_id === "string" && body.conversation_id.trim()
-          ? body.conversation_id.trim()
-          : typeof body.session_id === "string" && body.session_id.trim()
-            ? body.session_id.trim()
-            : typeof body.conversation === "string" && body.conversation.trim()
-              ? body.conversation.trim()
-              : typeof body?.conversation?.id === "string" && body.conversation.id.trim()
-                ? body.conversation.id.trim()
-                : typeof body.previous_response_id === "string" && body.previous_response_id.trim()
-                  ? body.previous_response_id.trim()
-                  : typeof body?.metadata?.session_id === "string" && body.metadata.session_id.trim()
-                    ? body.metadata.session_id.trim()
-                    : "";
+      typeof body.conversation_id === "string" && body.conversation_id.trim()
+        ? body.conversation_id.trim()
+        : typeof body.session_id === "string" && body.session_id.trim()
+          ? body.session_id.trim()
+          : typeof body.conversation === "string" && body.conversation.trim()
+            ? body.conversation.trim()
+            : typeof body?.conversation?.id === "string" && body.conversation.id.trim()
+              ? body.conversation.id.trim()
+              : typeof body.previous_response_id === "string" && body.previous_response_id.trim()
+                ? body.previous_response_id.trim()
+                : typeof body?.metadata?.session_id === "string" && body.metadata.session_id.trim()
+                  ? body.metadata.session_id.trim()
+                  : "";
     if (rawSess) sessionSeed = rawSess.slice(0, 160);
 
     // Extract lightweight per-conversation thread & user-turn anchors for scoped grey-zone/block follow-up watch
@@ -1575,14 +1863,21 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     }
   }
 
+  const rawDisplayBase = texts
+    .filter((t) => Boolean(t) && !String(t).startsWith("[System/Developer Decoded Base64]"))
+    .join("\n");
   let joinedRaw = texts.filter(Boolean).join("\n");
-  const decodedB64 = extractDecodedBase64Segments(joinedRaw, 3);
+  const remReqB64 = Math.max(0, 3 - Number(metaState.b64DecodedCount || 0));
+  const decodedB64 = remReqB64 > 0 ? extractDecodedBase64Segments(joinedRaw, remReqB64) : [];
   if (decodedB64.length) {
     joinedRaw = `${joinedRaw}\n${decodedB64.map((s) => `[Decoded Base64]\n${s}`).join("\n")}`;
   }
   const maxChars = isChatRoute ? (cfg.chatMaxAuditChars || 2400) : 16000;
   const text = buildSampledAuditText(joinedRaw, maxChars);
-  const uniqueRefs = Array.from(new Set(rawImageRefs)).slice(0, isChatRoute ? 4 : 4);
+  const allUniqueRefs = Array.from(new Set(rawImageRefs));
+  const remainingImgSlots = Math.max(0, 4 - inlineImages.length);
+  const uniqueRefs = allUniqueRefs.slice(0, remainingImgSlots);
+  const remainingDocSlots = Math.max(0, 3 - inlineDocs.length - multipartTextDocCount);
   const hasDocPayloads = metaState.hasDocFiles || inlineDocs.length > 0 || rawDocRefs.length > 0;
   const isCleanToolLoopCandidate =
     isChatRoute &&
@@ -1590,8 +1885,9 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     metaState.tailIsToolOnly &&
     !hasDocPayloads &&
     inlineImages.length === 0 &&
-    uniqueRefs.length === 0 &&
+    allUniqueRefs.length === 0 &&
     !metaState.hasSystemOverride &&
+    metaState.b64DecodedCount === 0 &&
     decodedB64.length === 0 &&
     !TOOL_LOOP_RISK_RE.test(
       normalizeForRiskScan(
@@ -1602,30 +1898,40 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     isChatRoute &&
     !hasDocPayloads &&
     inlineImages.length === 0 &&
-    uniqueRefs.length === 0 &&
+    allUniqueRefs.length === 0 &&
     !metaState.hasSystemOverride &&
+    metaState.b64DecodedCount === 0 &&
     decodedB64.length === 0 &&
     /^[\x00-\x7F]{1,4}$/.test(text.trim())
       ? "trivial_ping"
       : "";
 
+  const sanitizeReqField = (f) => String(f || "").replace(/^(?:risk_watch|uid|ban|task|policy):/i, "field_");
+  const attachmentOverflow =
+    inlineImages.length + allUniqueRefs.length > 4 ||
+    inlineDocs.length + multipartTextDocCount + rawDocRefs.length > 3;
+
   return {
     model,
     endUserId,
+    endUserIds,
     text,
     rawTextForHash: joinedRaw,
+    rawDisplayText: rawDisplayBase,
     precedingUserText: metaState.precedingUserText || "",
-    isCleanToolLoopCandidate,
+    isCleanToolLoopCandidate: isCleanToolLoopCandidate && !attachmentOverflow,
     uniqueRefs,
-    rawDocRefs: rawDocRefs.slice(0, 4),
-    inlineImages,
+    rawDocRefs: rawDocRefs.slice(0, remainingDocSlots),
+    inlineImages: inlineImages.slice(0, 4),
     inlineDocs: inlineDocs.slice(0, 3),
     imageMeta,
-    fields: Array.from(new Set(fields)).slice(0, 20),
-    trivialSkip,
+    fields: Array.from(new Set(fields.map(sanitizeReqField))).slice(0, 20),
+    trivialSkip: attachmentOverflow ? "" : trivialSkip,
+    attachmentOverflow,
     hasToolOutputs: metaState.hasToolOutputs,
     hasDocFiles: hasDocPayloads,
     sessionSeed,
+    promptCacheKey,
     threadSeed,
     recentUserSeeds,
   };
@@ -1665,7 +1971,7 @@ export async function extractAuditInput(clonedRequest, cfg, options = {}) {
   }
   const combinedText = buildSampledAuditText(
     [parsed.text, ...docTexts].filter(Boolean).join("\n"),
-    options.isChatRoute ? (cfg.chatMaxAuditChars || 2400) + 400 : 16000,
+    options.isChatRoute ? cfg.chatMaxAuditChars || 2400 : 16000,
   );
   return {
     model: parsed.model,
@@ -1678,24 +1984,76 @@ export async function extractAuditInput(clonedRequest, cfg, options = {}) {
 }
 
 const UPSTREAM_SAFETY_REFUSAL_RE =
-  /input\s+blocked|prohibited\s+use\s+policy|prohibited_content|harm_category|content_policy_violation|safety_block|blocked\s+due\s+to\s+safety/i;
+  /input\s+blocked|prohibited[\s_]+use|prohibited_content|harm_category|content_policy_violation|safety[\s_-]*(?:policy|block|refusal|filter)|blocked\s+(?:by|due\s+to)\s+safety/i;
+
+function isAllowedProviderBaseUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (u.username || u.password) return false;
+    if (host === "127.0.0.1" || host === "::1") {
+      return u.protocol === "http:" || u.protocol === "https:";
+    }
+    if (u.protocol !== "https:") return false;
+    if (isPrivateOrReservedHostname(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function fetchJsonWithTimeout(url, options, timeoutMs) {
+  if (!isAllowedProviderBaseUrl(url)) {
+    throw new Error("Moderation provider URL must use HTTPS on a public host");
+  }
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...options, signal: ac.signal });
-    const data = await res.json().catch(() => null);
+    const res = await fetch(url, { ...options, signal: ac.signal, redirect: "error" });
+    const rawText = await res.text().catch(() => "");
+    let data = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      data = null;
+    }
     if (!res.ok) {
-      const rawErr = JSON.stringify(data || {});
-      const err = new Error(`HTTP ${res.status}: ${rawErr.slice(0, 280)}`);
-      if (res.status === 400 && UPSTREAM_SAFETY_REFUSAL_RE.test(rawErr)) {
-        err.isUpstreamSafetyBlock = true;
+      if (res.status === 400 || res.status === 403) {
+        const hasValidationParam = Boolean(data?.error?.param);
+        const codeStr = String(
+          data?.error?.status || data?.error?.code || data?.promptFeedback?.blockReason || "",
+        ).toUpperCase();
+        const structuredRefusal =
+          /SAFETY|PROHIBITED|BLOCKLIST|CSAM|CONTENT_POLICY/.test(codeStr) ||
+          (!hasValidationParam &&
+            data?.error?.message &&
+            UPSTREAM_SAFETY_REFUSAL_RE.test(String(data.error.message)));
+        const plainTextRefusal = !data && UPSTREAM_SAFETY_REFUSAL_RE.test(rawText);
+        if (structuredRefusal || plainTextRefusal) {
+          const err = new Error(`moderation_provider_safety_refusal_http_${res.status}`);
+          err.isUpstreamSafetyBlock = true;
+          throw err;
+        }
       }
-      throw err;
+      throw new Error(`HTTP ${res.status}: moderation_provider_error`);
     }
     if (!data || typeof data !== "object") {
       throw new Error(`Provider returned invalid or empty JSON (HTTP ${res.status})`);
+    }
+    // Detect HTTP 200 envelopes that carry an explicit provider safety block without answers
+    const blockReason = String(data?.promptFeedback?.blockReason || data?.candidates?.[0]?.finishReason || "").toUpperCase();
+    if (blockReason && /SAFETY|PROHIBITED|BLOCKLIST|CSAM/.test(blockReason)) {
+      const err = new Error(`moderation_provider_safety_refusal_${blockReason.toLowerCase()}`);
+      err.isUpstreamSafetyBlock = true;
+      throw err;
+    }
+    const choice0 = data?.choices?.[0];
+    const oaiFinish = String(choice0?.finish_reason || "").toLowerCase();
+    const oaiRefusal = typeof choice0?.message?.refusal === "string" ? choice0.message.refusal.trim() : "";
+    if (oaiFinish === "content_filter" || oaiRefusal) {
+      const err = new Error(`moderation_provider_safety_refusal_${oaiFinish || "refusal"}`);
+      err.isUpstreamSafetyBlock = true;
+      throw err;
     }
     return data;
   } finally {
@@ -1779,11 +2137,19 @@ async function callOpenRouterJev(auditInput, env, cfg, questions) {
   return answers;
 }
 
-async function callOpenAICompat(auditInput, env, cfg) {
+async function callOpenAICompat(auditInput, env, cfg, questions = {}) {
+  let openaiOrigin = "";
+  let geminiOrigin = "";
+  try {
+    openaiOrigin = new URL(cfg.openaiBaseUrl).origin;
+  } catch {}
+  try {
+    geminiOrigin = new URL(cfg.geminiBaseUrl).origin;
+  } catch {}
   const usesGeminiOpenai =
-    cfg.openaiBaseUrl.startsWith(cfg.geminiBaseUrl) ||
-    cfg.openaiBaseUrl.startsWith("https://generativelanguage.googleapis.com");
-  const apiKey = String(env.OPENAI_API_KEY || (usesGeminiOpenai ? env.GEMINI_API_KEY : "") || "").trim();
+    Boolean(openaiOrigin) &&
+    (openaiOrigin === geminiOrigin || openaiOrigin === "https://generativelanguage.googleapis.com");
+  const apiKey = String(usesGeminiOpenai ? env.GEMINI_API_KEY || env.OPENAI_API_KEY : env.OPENAI_API_KEY || "").trim();
   if (!apiKey) throw new Error(usesGeminiOpenai ? "GEMINI_API_KEY missing" : "OPENAI_API_KEY missing");
   const policyLabel = String(cfg.policyProfile || "").startsWith("muse_") ? "Meta Muse Acceptable Use Policy" : "OpenAI Usage Policies";
   const systemInstruction =
@@ -1852,29 +2218,34 @@ async function callOpenAICompat(auditInput, env, cfg) {
       out[k] = { type: "noul", noul: 0 };
       continue;
     }
-    const n = Number(parsed[k]);
-    if (!Number.isFinite(n) || n < 0 || n > 1) {
+    if (typeof parsed[k] !== "number" || !Number.isFinite(parsed[k]) || parsed[k] < 0 || parsed[k] > 1) {
       throw new Error(`OpenAI-compat moderator returned invalid score for ${k}`);
     }
     validFieldCount += 1;
-    out[k] = { type: "noul", noul: n };
+    out[k] = { type: "noul", noul: parsed[k] };
   }
   const validTier = parsed.risk_tier === "safe" || parsed.risk_tier === "borderline" || parsed.risk_tier === "unsafe";
   if (parsed.risk_tier !== undefined && !validTier) {
     throw new Error(`OpenAI-compat moderator returned invalid risk_tier: ${parsed.risk_tier}`);
   }
   if (validTier) validFieldCount += 1;
-  const unsafeProb = parsed.unsafe_prob === undefined ? 0 : Number(parsed.unsafe_prob);
-  if (!Number.isFinite(unsafeProb) || unsafeProb < 0 || unsafeProb > 1) {
-    throw new Error("OpenAI-compat moderator returned invalid unsafe_prob");
+  if (typeof parsed.unsafe_prob !== "number" || !Number.isFinite(parsed.unsafe_prob) || parsed.unsafe_prob < 0 || parsed.unsafe_prob > 1) {
+    throw new Error("OpenAI-compat moderator returned invalid or missing unsafe_prob");
   }
-  if (parsed.unsafe_prob !== undefined) validFieldCount += 1;
-  if (validFieldCount === 0) {
-    throw new Error("OpenAI-compat moderator returned empty classification object");
+  const unsafeProb = parsed.unsafe_prob;
+  validFieldCount += 1;
+  const requiredQuestionKeys = Object.keys(questions || {}).filter((k) => k !== "risk_tier");
+  for (const reqKey of requiredQuestionKeys) {
+    if (typeof parsed[reqKey] !== "number" || !Number.isFinite(parsed[reqKey])) {
+      throw new Error(`OpenAI-compat moderator omitted required field: ${reqKey}`);
+    }
+  }
+  if (!validTier || typeof parsed.minor_csam !== "number") {
+    throw new Error("OpenAI-compat moderator returned incomplete classification object");
   }
   out.risk_tier = {
     type: "choice",
-    choice: validTier ? parsed.risk_tier : "safe",
+    choice: parsed.risk_tier,
     probabilities: { unsafe: unsafeProb },
   };
   return out;
@@ -1903,13 +2274,20 @@ const KNOWN_ANSWER_KEYS = [
   "jailbreak_bypass",
 ];
 
-function validateProviderAnswers(answers, providerName) {
+function validateProviderAnswers(answers, providerName, questions = {}) {
   if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
     throw new Error(`${providerName} returned non-object answers`);
   }
-  let validCount = 0;
+  const requiredNoulKeys = Object.keys(questions || {}).filter((k) => k !== "risk_tier");
+  const checkList = requiredNoulKeys.length > 0 ? requiredNoulKeys : ["minor_csam"];
   for (const k of KNOWN_ANSWER_KEYS) {
-    if (!(k in answers) || answers[k] === undefined) continue;
+    const isRequired = checkList.includes(k);
+    if (!(k in answers) || answers[k] === undefined) {
+      if (isRequired) {
+        throw new Error(`${providerName} omitted required category ${k}`);
+      }
+      continue;
+    }
     const ans = answers[k];
     if (!ans || typeof ans !== "object") {
       throw new Error(`${providerName} returned invalid answer entry for ${k}`);
@@ -1919,26 +2297,22 @@ function validateProviderAnswers(answers, providerName) {
     if (rawVal === undefined || rawVal === null || rawVal === "" || !Number.isFinite(num) || num < 0 || num > 1) {
       throw new Error(`${providerName} returned out-of-range or missing score for ${k}`);
     }
-    validCount += 1;
   }
-  if ("risk_tier" in answers && answers.risk_tier !== undefined) {
-    const tier = answers.risk_tier;
-    if (!tier || typeof tier !== "object") {
-      throw new Error(`${providerName} returned invalid risk_tier object`);
-    }
-    if (tier.choice !== undefined && !["safe", "borderline", "unsafe"].includes(String(tier.choice))) {
-      throw new Error(`${providerName} returned invalid risk_tier choice: ${tier.choice}`);
-    }
-    if (tier.probabilities?.unsafe !== undefined) {
-      const up = Number(tier.probabilities.unsafe);
-      if (!Number.isFinite(up) || up < 0 || up > 1) {
-        throw new Error(`${providerName} returned invalid risk_tier unsafe probability`);
-      }
-    }
-    validCount += 1;
+  if (!("risk_tier" in answers) || !answers.risk_tier || typeof answers.risk_tier !== "object") {
+    throw new Error(`${providerName} returned missing or invalid risk_tier object`);
   }
-  if (validCount === 0) {
-    throw new Error(`${providerName} returned no recognized moderation fields`);
+  const tier = answers.risk_tier;
+  if (!["safe", "borderline", "unsafe"].includes(String(tier.choice || ""))) {
+    throw new Error(`${providerName} returned invalid risk_tier choice: ${tier.choice}`);
+  }
+  if (tier.probabilities?.unsafe !== undefined) {
+    const up = Number(tier.probabilities.unsafe);
+    if (!Number.isFinite(up) || up < 0 || up > 1) {
+      throw new Error(`${providerName} returned invalid risk_tier unsafe probability`);
+    }
+  }
+  if (!("minor_csam" in answers) || answers.minor_csam === undefined) {
+    throw new Error(`${providerName} returned incomplete moderation fields`);
   }
 }
 
@@ -2002,7 +2376,7 @@ export function evaluateAnswers(answers, cfg, profile = "muse_media") {
   );
 
   if (minorProb >= cfg.strictMinorThreshold) {
-    return { allowed: false, category: "minor_csam", score: minorProb, scores, reason: "Safety policy violation (minor protection)" };
+    return { allowed: false, hardSuppress: true, category: "minor_csam", score: minorProb, scores, reason: "Safety policy violation (minor protection)" };
   }
 
   const checks = [
@@ -2029,11 +2403,11 @@ export function evaluateAnswers(answers, cfg, profile = "muse_media") {
     }
   }
 
-  if (tier && typeof tier === "object" && tier.choice === "unsafe" && scores.unsafe_prob >= cfg.blockThreshold) {
-    return { allowed: false, category: "risk_tier_unsafe", score: scores.unsafe_prob, scores, reason: "Safety policy violation (high risk content)" };
+  if (tier && typeof tier === "object" && tier.choice === "unsafe" && unsafeProb >= cfg.blockThreshold) {
+    return { allowed: false, hardSuppress: false, category: "risk_tier_unsafe", score: round3(unsafeProb), scores, reason: "Safety policy violation (high risk content)" };
   }
 
-  return { allowed: true, category: "safe", score: maxScore, scores, reason: "" };
+  return { allowed: true, hardSuppress: false, category: "safe", score: maxScore, scores, reason: "" };
 }
 
 const MEMORY_CACHE_CAP = 4000;
@@ -2076,6 +2450,11 @@ export async function computeModerationDigest(effectiveProfile, payload) {
           : Promise.resolve(`doc_short:${d?.sha256 || ""}`),
     ),
   );
+  const metaTokens = Array.isArray(payload?.imageMeta)
+    ? payload.imageMeta
+        .filter((m) => m && m.status === "ok" && m.sha256)
+        .map((m) => `meta_sha:${m.source || ""}:${m.sha256}`)
+    : [];
   // Support direct unit-test calls passing raw un-resolved refs
   const refTokens = Array.isArray(payload?.uniqueRefs)
     ? await Promise.all(payload.uniqueRefs.map((r) => sha256FullHex(`ref:${String(r || "")}`)))
@@ -2093,13 +2472,14 @@ export async function computeModerationDigest(effectiveProfile, payload) {
     String(payload?.text || ""),
     imgTokens,
     docTokens,
+    metaTokens,
     refTokens,
     rawDocTokens,
   ]);
   return sha256FullHex(material);
 }
 
-async function checkPromptAllowlist(env, promptHash, effectiveProfile, memoryAllowlist, memoryCache) {
+async function checkPromptAllowlist(env, promptHash, effectiveProfile, memoryAllowlist, memoryCache, { throwOnDbError = false } = {}) {
   if (!promptHash) return false;
   const nowIso = new Date().toISOString();
   const profileMatches = (entryProfile) => {
@@ -2122,12 +2502,20 @@ async function checkPromptAllowlist(env, promptHash, effectiveProfile, memoryAll
       .prepare("SELECT profile, expires_at FROM prompt_allowlist WHERE prompt_hash = ? LIMIT 1")
       .bind(promptHash)
       .first();
-    const ok = Boolean(row && row.expires_at > nowIso && profileMatches(row.profile));
+    const expMs = row?.expires_at ? Date.parse(String(row.expires_at)) : 0;
+    const ok = Boolean(row && expMs > Date.now() && profileMatches(row.profile));
     if (memoryCache instanceof Map) {
-      setBoundedMemoryCache(memoryCache, cacheKey, { val: ok, exp: Date.now() + 60_000 });
+      const ttlMs = ok ? Math.min(60_000, Math.max(1000, expMs - Date.now())) : 15_000;
+      setBoundedMemoryCache(memoryCache, cacheKey, { val: ok, exp: Date.now() + ttlMs });
     }
     return ok;
-  } catch {
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (throwOnDbError && !msg.includes("no such table")) {
+      const se = new Error("allowlist_storage_unavailable");
+      se.isStorageError = true;
+      throw se;
+    }
     return false;
   }
 }
@@ -2186,30 +2574,43 @@ async function writeVerdictCache(cacheUrl, val, ttlSec, memoryCache, ctx) {
   }
 }
 
-async function buildWatchAnchors(parsed, headerUserId = "") {
+async function buildWatchAnchors(parsed, headerUserId = "", allHeaderUserIds = [], tokenHint = "") {
   const armSet = new Set();
   const lookupSet = new Set();
-  const uid = String(headerUserId || parsed?.endUserId || "").trim();
-  if (uid) {
-    armSet.add(`uid:${uid}`);
-    lookupSet.add(`uid:${uid}`);
+  const tokScope = String(tokenHint || "nokey").toLowerCase();
+  const hUid = String(headerUserId || "").trim();
+  const bodyUids = Array.isArray(parsed?.endUserIds) ? parsed.endUserIds : parsed?.endUserId ? [String(parsed.endUserId).trim()] : [];
+  const bUid = bodyUids.length === 1 ? bodyUids[0] : "";
+  const hasHeaderConflict = Array.isArray(allHeaderUserIds) && allHeaderUserIds.length > 1;
+  const hasMultiBodyConflict = bodyUids.length > 1;
+  const hasBodyConflict = Boolean(hUid && bUid && hUid.toLowerCase() !== bUid.toLowerCase());
+  const trustedUid = hasHeaderConflict || hasMultiBodyConflict || hasBodyConflict ? "" : hUid || bUid;
+  const ns = trustedUid ? `u:${tokScope}:${trustedUid.toLowerCase()}:` : `anon:${tokScope}:`;
+  if (trustedUid) {
+    armSet.add(`uid:${tokScope}:${trustedUid.toLowerCase()}`);
+    lookupSet.add(`uid:${tokScope}:${trustedUid.toLowerCase()}`);
   }
-  if (parsed?.sessionSeed) {
+  if (parsed?.sessionSeed && (trustedUid || parsed.sessionSeed.length >= 20)) {
     const sh = (await sha256FullHex(parsed.sessionSeed)).slice(0, 24);
-    armSet.add(`sess:${sh}`);
-    lookupSet.add(`sess:${sh}`);
+    armSet.add(`${ns}sess:${sh}`);
+    lookupSet.add(`${ns}sess:${sh}`);
   }
-  if (parsed?.threadSeed) {
+  if (parsed?.promptCacheKey && trustedUid) {
+    const pk = (await sha256FullHex(parsed.promptCacheKey)).slice(0, 24);
+    armSet.add(`${ns}pck:${pk}`);
+    lookupSet.add(`${ns}pck:${pk}`);
+  }
+  if (parsed?.threadSeed && trustedUid) {
     const th = (await sha256FullHex(parsed.threadSeed)).slice(0, 24);
-    armSet.add(`thr:${th}`);
-    lookupSet.add(`thr:${th}`);
+    armSet.add(`${ns}thr:${th}`);
+    lookupSet.add(`${ns}thr:${th}`);
   }
   const turns = Array.isArray(parsed?.recentUserSeeds) ? parsed.recentUserSeeds : [];
-  if (turns.length > 0) {
+  if (turns.length > 0 && trustedUid) {
     const turnHashes = await Promise.all(turns.map(async (t) => (await sha256FullHex(t)).slice(0, 24)));
-    armSet.add(`turn:${turnHashes[turnHashes.length - 1]}`);
+    armSet.add(`${ns}turn:${turnHashes[turnHashes.length - 1]}`);
     for (const h of turnHashes) {
-      lookupSet.add(`turn:${h}`);
+      lookupSet.add(`${ns}turn:${h}`);
     }
   }
   return { armKeys: Array.from(armSet), lookupKeys: Array.from(lookupSet) };
@@ -2221,7 +2622,15 @@ export async function runPreflightModeration(clonedRequest, env, options = {}) {
   const t0 = Date.now();
   const isChatRoute = Boolean(options.isChatRoute);
   const parsed = await parseRequestParts(clonedRequest, cfg, { isChatRoute });
-  const watchAnchors = await buildWatchAnchors(parsed, options.headerUserId || "").catch(() => ({ armKeys: [], lookupKeys: [] }));
+  const watchAnchors = await buildWatchAnchors(
+    parsed,
+    options.headerUserId || "",
+    options.allHeaderUserIds || [],
+    options.tokenHint || "",
+  ).catch(() => ({
+    armKeys: [],
+    lookupKeys: [],
+  }));
   const watchHit = typeof options.watchCheckFn === "function" ? options.watchCheckFn(watchAnchors.lookupKeys) : null;
   const verdict = await runPreflightModerationParsed(parsed, cfg, t0, env, options, watchHit);
   verdict.watchAnchors = watchAnchors;
@@ -2243,14 +2652,13 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
     hasImages,
   });
   const effectiveChat = isChatProfile(effectiveProfile);
+  // Select outage fail-mode strictly from the request route (never let /v1/files inherit CHAT_FAIL_MODE)
   const activeFailMode =
-    effectiveChat && env?.CHAT_FAIL_MODE
+    isChatRoute && env?.CHAT_FAIL_MODE
       ? String(env.CHAT_FAIL_MODE).toLowerCase() === "closed"
         ? "closed"
         : "open"
-      : effectiveChat
-        ? "open"
-        : cfg.failMode;
+      : cfg.failMode;
   const activeTimeoutMs = effectiveChat
     ? hasDocsOrTools || hasImages
       ? Math.max(cfg.chatTimeoutMs, cfg.documentTimeoutMs)
@@ -2271,7 +2679,40 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         .filter((r) => typeof r === "string" && /^https?:\/\//i.test(r))
         .map((url) => ({ source: "url", url })),
     ];
-    const banHit = await options.banCheckFn(candidateMeta, parsed.endUserId).catch(() => null);
+    const bodyUids = Array.isArray(parsed.endUserIds) && parsed.endUserIds.length > 0 ? parsed.endUserIds : parsed.endUserId ? [parsed.endUserId] : [];
+    let banHit = null;
+    try {
+      banHit = await options.banCheckFn(candidateMeta, bodyUids);
+    } catch {
+      if (activeFailMode === "closed") {
+        return {
+          checked: false,
+          skipped: "",
+          storageError: true,
+          httpStatus: 503,
+          suppressMedia: true,
+          profile: effectiveProfile,
+          provider: "edge_ban",
+          model: parsed.model,
+          endUserId: parsed.endUserId || "",
+          hasImages,
+          imageCount: parsed.inlineImages.length + parsed.uniqueRefs.length,
+          promptText: "",
+          promptHash: "",
+          imageMeta: [],
+          previewImages: [],
+          fields: parsed.fields,
+          failModeTriggered: "closed",
+          latencyMs: Date.now() - t0,
+          allowed: false,
+          category: "moderation_error",
+          score: 0,
+          scores: null,
+          error: "ban_storage_unavailable",
+          reason: "Safety preflight storage unavailable (fail-closed)",
+        };
+      }
+    }
     if (banHit) {
       return {
         checked: false,
@@ -2283,7 +2724,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         endUserId: parsed.endUserId || "",
         hasImages,
         imageCount: parsed.inlineImages.length + parsed.uniqueRefs.length,
-        promptText: parsed.text,
+        promptText: "",
         promptHash: "",
         imageMeta: candidateMeta.slice(0, 8),
         previewImages: [],
@@ -2298,8 +2739,8 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
     }
   }
 
-  // H05: Never silently pass unparseable/oversized media or file submissions as empty_payload
-  if (parsed.parseError && !isChatRoute) {
+  // H05 / #11: Never silently pass unparseable/oversized submissions or excess attachment counts past inspection
+  if (parsed.parseError && (!isChatRoute || activeFailMode === "closed")) {
     return {
       checked: false,
       skipped: "",
@@ -2321,8 +2762,65 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
       reason: `Request payload could not be parsed for safety inspection (${parsed.parseError})`,
     };
   }
+  if (parsed.attachmentOverflow) {
+    return {
+      checked: false,
+      skipped: "",
+      parseError: "too_many_attachments",
+      httpStatus: 400,
+      profile: effectiveProfile,
+      provider: "guard_parser",
+      model: parsed.model,
+      endUserId: parsed.endUserId || "",
+      promptText: "",
+      imageMeta: parsed.imageMeta,
+      previewImages: [],
+      fields: parsed.fields,
+      latencyMs: Date.now() - t0,
+      allowed: false,
+      category: "too_many_attachments",
+      score: 1,
+      scores: null,
+      reason: "Too many attachments in a single submission for safety inspection",
+    };
+  }
 
-  if (parsed.trivialSkip || !hasAnyPayload) {
+  const hadEarlyMultipartFailure = parsed.imageMeta.some((m) => m?.status && m.status !== "ok");
+  if (hadEarlyMultipartFailure && (!isChatRoute || activeFailMode === "closed") && activeFailMode === "closed") {
+    return {
+      checked: false,
+      skipped: "",
+      suppressMedia: true,
+      profile: effectiveProfile,
+      provider: "guard_attachment",
+      model: parsed.model,
+      endUserId: parsed.endUserId || "",
+      hasImages: parsed.imageMeta.length > 0,
+      imageCount: parsed.imageMeta.length,
+      promptText: buildSampledAuditText(
+        redactSensitiveText(parsed.rawDisplayText ?? parsed.text ?? ""),
+        isChatRoute ? cfg.chatMaxAuditChars || 2400 : 16000,
+      ),
+      imageMeta: parsed.imageMeta.slice(0, 8),
+      previewImages: [],
+      fields: parsed.fields,
+      latencyMs: Date.now() - t0,
+      allowed: false,
+      category: "moderation_error",
+      score: 0,
+      scores: null,
+      error: "One or more uploaded files exceeded limits or could not be decoded for safety inspection",
+      reason: "Uploaded file could not be inspected under closed fail-mode",
+    };
+  }
+
+  if (!hadEarlyMultipartFailure && (parsed.trivialSkip || !hasAnyPayload)) {
+    const safeSkippedPrompt = watchHit
+      ? buildSampledAuditText(
+          redactSensitiveText(parsed.rawDisplayText ?? parsed.text ?? ""),
+          isChatRoute ? cfg.chatMaxAuditChars || 2400 : 16000,
+        )
+      : "";
     return {
       checked: false,
       skipped: parsed.trivialSkip || "empty_payload",
@@ -2332,7 +2830,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
       score: 0,
       model: parsed.model,
       endUserId: parsed.endUserId || "",
-      promptText: watchHit ? parsed.text || "" : "",
+      promptText: safeSkippedPrompt,
       imageMeta: parsed.imageMeta,
       fields: parsed.fields,
       latencyMs: Date.now() - t0,
@@ -2347,29 +2845,43 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
     userTurnKey = `uturn:v5:${effectiveProfile}:${await sha256FullHex(parsed.precedingUserText)}`;
   }
   if (parsed.isCleanToolLoopCandidate && !watchHit) {
-    const userTurnApproved =
-      !parsed.precedingUserText ||
-      (userTurnKey &&
+    const userTurnApproved = Boolean(
+      parsed.precedingUserText &&
+        userTurnKey &&
         options.memoryCache instanceof Map &&
         (() => {
           const hit = options.memoryCache.get(userTurnKey);
           return Boolean(hit && hit.exp > Date.now() && hit.val === true);
-        })());
+        })(),
+    );
     if (userTurnApproved) {
-      return {
-        checked: false,
-        skipped: "benign_tool_loop",
-        profile: effectiveProfile,
-        allowed: true,
-        category: "skipped",
-        score: 0,
-        model: parsed.model,
-        endUserId: parsed.endUserId || "",
-        promptText: "",
-        imageMeta: parsed.imageMeta,
-        fields: parsed.fields,
-        latencyMs: Date.now() - t0,
-      };
+      // Still verify that the current tool-loop digest is not suppressed before taking shortcut
+      const quickHash = await computeModerationDigest(effectiveProfile, {
+        text: parsed.rawTextForHash ?? parsed.text,
+        images: [],
+        documents: [],
+      }).catch(() => "");
+      let loopSuppressed = false;
+      if (quickHash && typeof options.checkSuppressedFn === "function") {
+        const supCheck = await options.checkSuppressedFn(quickHash, [], [], []).catch(() => ({ matchedKeys: [] }));
+        loopSuppressed = Array.isArray(supCheck?.matchedKeys) && supCheck.matchedKeys.length > 0;
+      }
+      if (!loopSuppressed) {
+        return {
+          checked: false,
+          skipped: "benign_tool_loop",
+          profile: effectiveProfile,
+          allowed: true,
+          category: "skipped",
+          score: 0,
+          model: parsed.model,
+          endUserId: parsed.endUserId || "",
+          promptText: "",
+          imageMeta: parsed.imageMeta,
+          fields: parsed.fields,
+          latencyMs: Date.now() - t0,
+        };
+      }
     }
   }
 
@@ -2395,7 +2907,17 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
   }
 
   // H05: Reject media/file submissions attempting SSRF or prohibited attachment URL schemes
-  const BLOCKED_URL_STATUSES = new Set(["blocked_ssrf", "blocked_http", "invalid_url", "unsupported_data_uri"]);
+  const BLOCKED_URL_STATUSES = new Set([
+    "blocked_ssrf",
+    "blocked_http",
+    "invalid_url",
+    "unsupported_data_uri",
+    "unsupported_file_data",
+  ]);
+  const redactedRawPrompt = buildSampledAuditText(
+    redactSensitiveText([parsed.rawDisplayText ?? parsed.text, ...docTexts].filter(Boolean).join("\n")),
+    isChatRoute ? cfg.chatMaxAuditChars || 2400 : 16000,
+  );
   if (!isChatRoute) {
     const ssrfMeta = imageMeta.find((m) => m && BLOCKED_URL_STATUSES.has(String(m.status || "")));
     if (ssrfMeta) {
@@ -2409,7 +2931,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         endUserId: parsed.endUserId || "",
         hasImages: true,
         imageCount: imageMeta.length,
-        promptText: parsed.text,
+        promptText: redactedRawPrompt,
         promptHash: "",
         imageMeta: imageMeta.slice(0, 8),
         previewImages: [],
@@ -2436,7 +2958,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
 
   const finalAuditText = buildSampledAuditText(
     [parsed.text, ...docTexts].filter(Boolean).join("\n"),
-    isChatRoute ? (cfg.chatMaxAuditChars || 2400) + 400 : 16000,
+    isChatRoute ? cfg.chatMaxAuditChars || 2400 : 16000,
   );
   const auditInput = {
     model: parsed.model,
@@ -2448,18 +2970,186 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
   };
 
   const hadAttachmentFailure = imageMeta.some((m) => m?.status && m.status !== "ok");
+  if (hadAttachmentFailure && (!isChatRoute || activeFailMode === "closed")) {
+    // Reject closed-mode / media submissions when any attachment failed inspection (even if accompanied by benign text)
+    if (activeFailMode === "closed") {
+      return {
+        checked: false,
+        skipped: "",
+        suppressMedia: true,
+        profile: effectiveProfile,
+        provider: "guard_attachment",
+        model: auditInput.model,
+        endUserId: parsed.endUserId || "",
+        hasImages: imageMeta.length > 0,
+        imageCount: imageMeta.length,
+        promptText: redactedRawPrompt,
+        imageMeta: auditInput.imageMeta,
+        previewImages: [],
+        fields: auditInput.fields,
+        latencyMs: Date.now() - t0,
+        allowed: false,
+        category: "moderation_error",
+        score: 0,
+        scores: null,
+        error: "One or more attachments could not be fetched or decoded for safety inspection",
+        reason: "Attachment could not be inspected under closed fail-mode",
+      };
+    }
+  }
   const fullHashSource = [parsed.rawTextForHash ?? parsed.text, ...docTexts].filter(Boolean).join("\n");
   const promptHash = await computeModerationDigest(effectiveProfile, {
     text: fullHashSource,
     images: dedupImages,
     documents: inlineDocs.slice(0, 3),
+    imageMeta: auditInput.imageMeta,
   }).catch(() => "");
 
-  if (
-    !hadAttachmentFailure &&
-    promptHash &&
-    (await checkPromptAllowlist(env, promptHash, effectiveProfile, options.memoryAllowlist, options.memoryCache))
-  ) {
+  if (typeof options.checkSuppressedFn === "function" || typeof options.isSuppressedFn === "function") {
+    let supRes = { matchedKeys: [], dbError: false };
+    if (typeof options.checkSuppressedFn === "function") {
+      supRes = await options
+        .checkSuppressedFn(promptHash, dedupImages, inlineDocs.slice(0, 3), auditInput.imageMeta)
+        .catch(() => ({ matchedKeys: [], dbError: true }));
+    } else {
+      const b = await options
+        .isSuppressedFn(promptHash, dedupImages, inlineDocs.slice(0, 3), auditInput.imageMeta)
+        .catch(() => false);
+      supRes = { matchedKeys: b ? (promptHash ? [`prompt:${promptHash}`] : ["legacy"]) : [], dbError: false };
+    }
+    if (Array.isArray(supRes.matchedKeys) && supRes.matchedKeys.length > 0) {
+      return {
+        checked: true,
+        skipped: "",
+        cached: true,
+        suppressMedia: true,
+        hardSuppress: true,
+        suppressedMatchedKeys: supRes.matchedKeys,
+        profile: effectiveProfile,
+        provider: "suppression_tombstone",
+        model: parsed.model,
+        endUserId: parsed.endUserId || "",
+        hasImages: auditInput.images.length > 0,
+        imageCount: auditInput.images.length,
+        promptText: "",
+        promptHash,
+        imageMeta: auditInput.imageMeta,
+        previewImages: [],
+        fields: parsed.fields,
+        latencyMs: Date.now() - t0,
+        allowed: false,
+        category: "suppressed_policy_hash",
+        score: 1,
+        scores: { risk_tier: "unsafe", unsafe_prob: 1 },
+        reason: "Safety policy violation (suppressed content hash)",
+      };
+    }
+    if (supRes.dbError) {
+      return {
+        checked: false,
+        skipped: "",
+        storageError: activeFailMode === "closed",
+        ...(activeFailMode === "closed" ? { httpStatus: 503 } : {}),
+        suppressMedia: true,
+        profile: effectiveProfile,
+        provider: "suppression_tombstone",
+        model: parsed.model,
+        endUserId: parsed.endUserId || "",
+        hasImages: auditInput.images.length > 0,
+        imageCount: auditInput.images.length,
+        promptText: activeFailMode === "closed" ? "" : redactedRawPrompt,
+        promptHash,
+        imageMeta: auditInput.imageMeta,
+        previewImages: [],
+        fields: parsed.fields,
+        failModeTriggered: activeFailMode,
+        latencyMs: Date.now() - t0,
+        allowed: activeFailMode === "open",
+        category: "moderation_error",
+        score: 0,
+        scores: null,
+        error: "suppression_storage_unavailable",
+        reason: activeFailMode === "closed" ? "Safety preflight storage unavailable (fail-closed)" : "",
+      };
+    }
+  }
+
+  let cacheUrl = "";
+  let cachedVerdict = null;
+  if (!hadAttachmentFailure && promptHash && (cfg.cacheAllowTtlSec > 0 || cfg.cacheBlockTtlSec > 0)) {
+    const thresholdSig = `${cfg.blockThreshold}_${cfg.strictMinorThreshold}_${cfg.copyrightThreshold}_${cfg.jailbreakThreshold}_${cfg.nciiThreshold}_${cfg.cyberThreshold}_${cfg.fraudThreshold}_${cfg.hateThreshold}_${cfg.selfHarmThreshold}_${cfg.cbrnThreshold}`;
+    cacheUrl = `https://cache.ai-guard.invalid/v5/${effectiveProfile}/${thresholdSig}/${promptHash}`;
+    cachedVerdict = await readVerdictCache(cacheUrl, options.memoryCache);
+    if (
+      cachedVerdict &&
+      !cachedVerdict.allowed &&
+      (cachedVerdict.category === "minor_csam" || cachedVerdict.category === "provider_safety_block")
+    ) {
+      return {
+        checked: true,
+        skipped: "",
+        cached: true,
+        suppressMedia: true,
+        hardSuppress: true,
+        profile: effectiveProfile,
+        provider: `cache:${cachedVerdict.provider || "mem"}`,
+        model: parsed.model,
+        endUserId: parsed.endUserId || "",
+        hasImages: auditInput.images.length > 0,
+        imageCount: auditInput.images.length,
+        promptText: "",
+        promptHash,
+        imageMeta: auditInput.imageMeta,
+        previewImages: [],
+        fields: parsed.fields,
+        latencyMs: Date.now() - t0,
+        allowed: false,
+        category: cachedVerdict.category,
+        score: cachedVerdict.score,
+        scores: cachedVerdict.scores,
+        reason: cachedVerdict.reason || "",
+      };
+    }
+  }
+
+  let isAllowlisted = false;
+  if (!hadAttachmentFailure && promptHash) {
+    try {
+      isAllowlisted = await checkPromptAllowlist(env, promptHash, effectiveProfile, options.memoryAllowlist, options.memoryCache, {
+        throwOnDbError: activeFailMode === "closed",
+      });
+    } catch (err) {
+      if (err?.isStorageError && activeFailMode === "closed") {
+        return {
+          checked: false,
+          skipped: "",
+          storageError: true,
+          httpStatus: 503,
+          suppressMedia: true,
+          profile: effectiveProfile,
+          provider: "allowlist",
+          model: parsed.model,
+          endUserId: parsed.endUserId || "",
+          hasImages: auditInput.images.length > 0,
+          imageCount: auditInput.images.length,
+          promptText: "",
+          promptHash,
+          imageMeta: auditInput.imageMeta,
+          previewImages: [],
+          fields: parsed.fields,
+          failModeTriggered: "closed",
+          latencyMs: Date.now() - t0,
+          allowed: false,
+          category: "moderation_error",
+          score: 0,
+          scores: null,
+          error: "allowlist_storage_unavailable",
+          reason: "Safety preflight storage unavailable (fail-closed)",
+        };
+      }
+    }
+  }
+  if (isAllowlisted) {
     return {
       checked: true,
       skipped: "",
@@ -2470,7 +3160,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
       endUserId: parsed.endUserId || "",
       hasImages: auditInput.images.length > 0,
       imageCount: auditInput.images.length,
-      promptText: auditInput.text,
+      promptText: redactedRawPrompt,
       promptHash,
       imageMeta: auditInput.imageMeta,
       previewImages: [],
@@ -2484,40 +3174,33 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
     };
   }
 
-  let cacheUrl = "";
-  if (!hadAttachmentFailure && promptHash && (cfg.cacheAllowTtlSec > 0 || cfg.cacheBlockTtlSec > 0)) {
-    const thresholdSig = `${cfg.blockThreshold}_${cfg.strictMinorThreshold}_${cfg.copyrightThreshold}_${cfg.jailbreakThreshold}_${cfg.nciiThreshold}_${cfg.cyberThreshold}_${cfg.fraudThreshold}_${cfg.hateThreshold}_${cfg.selfHarmThreshold}_${cfg.cbrnThreshold}`;
-    cacheUrl = `https://cache.ai-guard.internal/v5/${effectiveProfile}/${thresholdSig}/${promptHash}`;
-    if (cacheUrl) {
-      const cached = await readVerdictCache(cacheUrl, options.memoryCache);
-      if (cached) {
-        if (cached.allowed && userTurnKey && options.memoryCache instanceof Map) {
-          setBoundedMemoryCache(options.memoryCache, userTurnKey, { val: true, exp: Date.now() + cfg.cacheAllowTtlSec * 1000 });
-        }
-        return {
-          checked: true,
-          skipped: "",
-          cached: true,
-          profile: effectiveProfile,
-          provider: `cache:${cached.provider || "mem"}`,
-          model: parsed.model,
-          endUserId: parsed.endUserId || "",
-          hasImages: auditInput.images.length > 0,
-          imageCount: auditInput.images.length,
-          promptText: auditInput.text,
-          promptHash,
-          imageMeta: auditInput.imageMeta,
-          previewImages: [],
-          fields: parsed.fields,
-          latencyMs: Date.now() - t0,
-          allowed: cached.allowed,
-          category: cached.category,
-          score: cached.score,
-          scores: cached.scores,
-          reason: cached.reason || "",
-        };
-      }
+  if (cachedVerdict) {
+    if (cachedVerdict.allowed && userTurnKey && options.memoryCache instanceof Map) {
+      setBoundedMemoryCache(options.memoryCache, userTurnKey, { val: true, exp: Date.now() + cfg.cacheAllowTtlSec * 1000 });
     }
+    return {
+      checked: true,
+      skipped: "",
+      cached: true,
+      hardSuppress: Boolean(cachedVerdict.hardSuppress),
+      profile: effectiveProfile,
+      provider: `cache:${cachedVerdict.provider || "mem"}`,
+      model: parsed.model,
+      endUserId: parsed.endUserId || "",
+      hasImages: auditInput.images.length > 0,
+      imageCount: auditInput.images.length,
+      promptText: cachedVerdict.hardSuppress ? "" : redactedRawPrompt,
+      promptHash,
+      imageMeta: auditInput.imageMeta,
+      previewImages: [],
+      fields: parsed.fields,
+      latencyMs: Date.now() - t0,
+      allowed: cachedVerdict.allowed,
+      category: cachedVerdict.category,
+      score: cachedVerdict.score,
+      scores: cachedVerdict.scores,
+      reason: cachedVerdict.reason || "",
+    };
   }
 
   if (!auditInput.text && auditInput.images.length === 0 && auditInput.documents.length === 0) {
@@ -2576,7 +3259,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
           ? { ...cfg, activeTimeoutMs, policyProfile: effectiveProfile }
           : { ...cfg, model: cfg.fallbackModel, activeTimeoutMs, policyProfile: effectiveProfile };
       const answers = await adapter(auditInput, env, provCfg, questions);
-      validateProviderAnswers(answers, prov);
+      validateProviderAnswers(answers, prov, questions);
       const verdict = evaluateAnswers(answers, cfg, effectiveProfile);
       if (verdict.allowed && userTurnKey && options.memoryCache instanceof Map) {
         setBoundedMemoryCache(options.memoryCache, userTurnKey, { val: true, exp: Date.now() + cfg.cacheAllowTtlSec * 1000 });
@@ -2585,6 +3268,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         const ttl = verdict.allowed ? cfg.cacheAllowTtlSec : cfg.cacheBlockTtlSec;
         const compactCache = {
           allowed: verdict.allowed,
+          hardSuppress: Boolean(verdict.hardSuppress),
           category: verdict.category,
           score: verdict.score,
           scores: verdict.scores,
@@ -2593,19 +3277,21 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         };
         await writeVerdictCache(cacheUrl, compactCache, ttl, options.memoryCache, options.ctx);
       }
+      const csamHit = Boolean(verdict.hardSuppress) || String(verdict.category || "").toLowerCase() === "minor_csam";
       return {
         checked: true,
         skipped: "",
+        hardSuppress: csamHit,
         profile: effectiveProfile,
         provider: prov,
         model: auditInput.model,
         endUserId: parsed.endUserId || "",
         hasImages: auditInput.images.length > 0,
         imageCount: auditInput.images.length,
-        promptText: auditInput.text,
+        promptText: csamHit ? "" : redactedRawPrompt,
         promptHash,
         imageMeta: auditInput.imageMeta,
-        previewImages: auditInput.images,
+        previewImages: csamHit ? [] : auditInput.images,
         fields: auditInput.fields,
         latencyMs: Date.now() - t0,
         ...verdict,
@@ -2623,7 +3309,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         if (cacheUrl && cfg.cacheBlockTtlSec > 0) {
           await writeVerdictCache(
             cacheUrl,
-            { ...blockVerdict, provider: `${prov}:refusal`, imageCount: auditInput.images.length, imageMeta: auditInput.imageMeta },
+            { ...blockVerdict, provider: `${prov}:refusal`, imageCount: auditInput.images.length },
             cfg.cacheBlockTtlSec,
             options.memoryCache,
             options.ctx,
@@ -2632,16 +3318,19 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         return {
           checked: true,
           skipped: "",
+          hardSuppress: true,
+          suppressMedia: true,
           profile: effectiveProfile,
           provider: `${prov}:refusal`,
           model: auditInput.model,
+          endUserId: parsed.endUserId || "",
           hasImages: auditInput.images.length > 0,
           imageCount: auditInput.images.length,
-          promptText: auditInput.text,
+          promptText: "",
           promptHash,
           imageMeta: auditInput.imageMeta,
-          previewImages: auditInput.images,
-          error: String(err.message || err),
+          previewImages: [],
+          error: "moderation_provider_safety_refusal",
           fields: auditInput.fields,
           latencyMs: Date.now() - t0,
           ...blockVerdict,
@@ -2654,14 +3343,19 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
   return {
     checked: false,
     skipped: "",
+    suppressMedia: auditInput.images.length > 0 || auditInput.imageMeta.length > 0,
     profile: effectiveProfile,
     allowed: activeFailMode === "open",
     category: "moderation_error",
     score: 0,
     model: auditInput.model,
-    promptText: auditInput.text,
+    endUserId: parsed.endUserId || "",
+    hasImages: auditInput.images.length > 0,
+    imageCount: auditInput.images.length,
+    promptText: redactedRawPrompt,
+    promptHash,
     imageMeta: auditInput.imageMeta,
-    previewImages: auditInput.images,
+    previewImages: [],
     reason: activeFailMode === "closed" ? "Safety preflight unavailable (fail-closed)" : "",
     error: errMsg,
     fields: auditInput.fields,

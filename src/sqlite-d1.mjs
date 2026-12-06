@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS audit_images (
   PRIMARY KEY (sha256, part)
 );
 CREATE INDEX IF NOT EXISTS idx_audit_images_created ON audit_images (created_at);
+
+CREATE TABLE IF NOT EXISTS suppressed_media (
+  sha256 TEXT PRIMARY KEY,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 `;
 
 function normalizeParam(val) {
@@ -118,19 +124,54 @@ export function createSqliteD1(dbPath = ":memory:") {
   }
 
   const db = new DatabaseSync(target);
+  try {
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+  } catch {
+    // Existing databases keep their configured auto_vacuum mode
+  }
   if (target !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL;");
   }
+  db.exec("PRAGMA secure_delete = ON;");
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA temp_store = MEMORY;");
   db.exec("PRAGMA foreign_keys = ON;");
   db.exec(INIT_SCHEMA_SQL);
 
+  let autoVacuumMode = 0;
+  try {
+    autoVacuumMode = Number(db.prepare("PRAGMA auto_vacuum;").get()?.auto_vacuum ?? 0);
+  } catch {
+    autoVacuumMode = 0;
+  }
+
   let closed = false;
   return {
+    isSqlite: true,
+    autoVacuumMode,
     prepare(sql) {
       return new SqliteD1PreparedStatement(db, String(sql || ""));
+    },
+
+    async maintenance() {
+      if (closed) return;
+      try {
+        db.exec("PRAGMA incremental_vacuum(200);");
+      } catch {
+        // Ignore if database was initialized before auto_vacuum = INCREMENTAL
+      }
+      if (target !== ":memory:") {
+        try {
+          db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        } catch {
+          try {
+            db.exec("PRAGMA wal_checkpoint(PASSIVE);");
+          } catch {
+            // Ignore busy checkpoint
+          }
+        }
+      }
     },
 
     async batch(statements) {

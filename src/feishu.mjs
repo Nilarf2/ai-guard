@@ -5,12 +5,26 @@
  * - 2-Way Bot Command Webhook & Card Callback handler (`card.action.trigger`, `im.message.receive_v1`)
  */
 
-import { extractPixelUsers, isMinorCsamVerdict, queryAuditLogs, readAuditImage, redactSensitiveText } from "./audit-log.mjs";
-import { buildOssThumbUrl, detectImageMimeFromBytes, fetchSafePublicBinary, isSafePublicImageUrl, readBodyWithByteLimit } from "./moderation.mjs";
+import {
+  canonicalizeIp,
+  extractPixelUsers,
+  isHardSuppressedAudit,
+  isMediaShaSuppressed,
+  isMinorCsamVerdict,
+  isStrongAdminSecret,
+  queryAuditLogs,
+  readAuditImage,
+  redactSensitiveText,
+  resolveFixedSuppressedError,
+  shouldSuppressAuditMedia,
+} from "./audit-log.mjs";
+import { isPrivateOrReservedHostname, readBodyWithByteLimit } from "./moderation.mjs";
 
 const COOKIE_NAME = "ai_guard_sess";
 const OAUTH_NONCE_COOKIE = "ai_guard_oauth_nonce";
 const FEISHU_WEBHOOK_MAX_BYTES = 256 * 1024;
+const MEMORY_ENTITY_CAP = 500;
+const ALLOWED_PROFILES = new Set(["*", "strict_media", "muse_media", "oai_media", "muse_chat", "oai_chat", "chat_strict"]);
 const SCHEMA_INIT_DBS = new WeakSet();
 const TOKEN_CACHE = new Map();
 
@@ -34,29 +48,66 @@ export const DYNAMIC_THRESHOLD_LIMITS = {
   ncii_threshold: { envKey: "NCII_THRESHOLD", min: 0.60, max: 0.92, defaultVal: 0.78, label: "NCII非自愿私密图阈值" },
 };
 
+function isAllowedFeishuEndpointUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) return false;
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (host === "127.0.0.1" || host === "::1") {
+      return u.protocol === "http:" || u.protocol === "https:";
+    }
+    if (u.protocol !== "https:") return false;
+    if (isPrivateOrReservedHostname(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sha256FullHexBytes(uint8) {
+  const digest = await crypto.subtle.digest("SHA-256", uint8);
+  const bytes = new Uint8Array(digest);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
 export function validateDynamicSettingUpdate(key, rawValue) {
   const k = String(key || "").trim();
   if (k === "chat_moderation") {
-    const v = String(rawValue || "").trim().toLowerCase();
+    const v = String(rawValue ?? "").trim().toLowerCase();
     if (v !== "active" && v !== "paused") return { ok: false, error: "chat_moderation must be active or paused" };
     return { ok: true, key: k, value: v, label: "对话审核开关" };
   }
   if (k === "chat_log_allowed") {
-    const v = String(rawValue || "").trim().toLowerCase();
-    if (v !== "true" && v !== "false") return { ok: false, error: "chat_log_allowed must be true or false" };
+    if (typeof rawValue !== "boolean" && rawValue !== "true" && rawValue !== "false") {
+      return { ok: false, error: "chat_log_allowed must be boolean true or false" };
+    }
+    const v = String(rawValue).toLowerCase();
     return { ok: true, key: k, value: v, label: "200对话全量日志" };
   }
   if (k === "allowed_relay_ips") {
-    const raw = String(rawValue ?? "").trim();
-    if (!raw || raw === "*") return { ok: true, key: k, value: "", label: "可信中转IP白名单" };
-    const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
-    const ipRe = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F:]{2,45})$/;
+    if (typeof rawValue !== "string") {
+      return { ok: false, error: "allowed_relay_ips must be a string" };
+    }
+    const raw = rawValue.trim();
+    if (raw === "" || raw === "*") return { ok: true, key: k, value: "", label: "可信中转IP白名单" };
+    const parts = raw.split(",").map((s) => s.trim());
+    if (parts.some((p) => !p)) {
+      return { ok: false, error: "allowed_relay_ips contains empty list item" };
+    }
+    const canonicalParts = [];
     for (const p of parts) {
-      if (!ipRe.test(p)) {
+      const canon = canonicalizeIp(p);
+      if (!canon) {
         return { ok: false, error: `Invalid IP address in allowed_relay_ips: ${p}` };
       }
+      if (!canonicalParts.includes(canon)) canonicalParts.push(canon);
     }
-    return { ok: true, key: k, value: parts.join(","), label: "可信中转IP白名单" };
+    return { ok: true, key: k, value: canonicalParts.join(","), label: "可信中转IP白名单" };
+  }
+  if (!Object.prototype.hasOwnProperty.call(DYNAMIC_THRESHOLD_LIMITS, k)) {
+    return { ok: false, error: `Unsupported setting key: ${k}` };
   }
   const spec = DYNAMIC_THRESHOLD_LIMITS[k];
   if (!spec) return { ok: false, error: `Unsupported setting key: ${k}` };
@@ -134,6 +185,8 @@ export function parseFeishuConfig(env = {}) {
     : alertReceiveId.startsWith("ou_")
       ? "open_id"
       : "union_id";
+  const rawSessionSecret = String(env.FEISHU_SESSION_SECRET || env.GUARD_ADMIN_TOKEN || "").trim();
+  const sessionSecret = isStrongAdminSecret(rawSessionSecret) ? rawSessionSecret : "";
   return {
     appId: String(env.FEISHU_APP_ID || "").trim(),
     appSecret: String(env.FEISHU_APP_SECRET || "").trim(),
@@ -141,12 +194,13 @@ export function parseFeishuConfig(env = {}) {
     encryptKey: String(env.FEISHU_ENCRYPT_KEY || "").trim(),
     allowedUnionIds,
     allowedOpenIds,
+    allowTenantWideAdmin: String(env.FEISHU_ALLOW_TENANT_WIDE_ADMIN || "").toLowerCase() === "true",
     allowedChatIds: splitCsv(env.FEISHU_ALLOWED_CHAT_IDS || (alertReceiveId.startsWith("oc_") ? alertReceiveId : "")),
     tenantKey: String(env.FEISHU_TENANT_KEY || "").trim(),
     alertReceiveId,
     alertReceiveType: String(env.FEISHU_ALERT_RECEIVE_TYPE || inferredType).trim(),
     panelOrigin: String(env.FEISHU_PANEL_ORIGIN || "").trim().replace(/\/+$/, ""),
-    sessionSecret: String(env.FEISHU_SESSION_SECRET || env.GUARD_ADMIN_TOKEN || "").trim(),
+    sessionSecret,
     feishuApiBase: String(env.FEISHU_API_BASE || "https://open.feishu.cn").replace(/\/+$/, ""),
     feishuAuthBase: String(env.FEISHU_AUTH_BASE || "https://accounts.feishu.cn").replace(/\/+$/, ""),
   };
@@ -158,10 +212,10 @@ export function isFeishuConfigured(env = {}) {
 }
 
 function isAuthorizedIdentity({ unionId = "", openId = "", tenantKey = "" }, cfg) {
-  if (cfg.tenantKey && tenantKey && tenantKey !== cfg.tenantKey) return false;
+  if (cfg.tenantKey && tenantKey !== cfg.tenantKey) return false;
   if (cfg.allowedUnionIds.length > 0 && unionId && cfg.allowedUnionIds.includes(unionId)) return true;
   if (cfg.allowedOpenIds.length > 0 && openId && cfg.allowedOpenIds.includes(openId)) return true;
-  if (cfg.allowedUnionIds.length === 0 && cfg.allowedOpenIds.length === 0) {
+  if (cfg.allowedUnionIds.length === 0 && cfg.allowedOpenIds.length === 0 && cfg.allowTenantWideAdmin) {
     return Boolean(cfg.tenantKey && tenantKey === cfg.tenantKey);
   }
   return false;
@@ -288,40 +342,67 @@ export async function ensureExtendedSchema(env) {
   return db;
 }
 
-export async function upsertPromptAllowlist(env, memoryAllowlist, { promptHash, profile = "*", sampleText = "", note = "", addedBy = "", ttlDays = 30 }) {
-  if (!promptHash) return null;
+export async function upsertPromptAllowlist(
+  env,
+  memoryAllowlist,
+  { promptHash, profile = "*", sampleText = "", note = "", addedBy = "", ttlDays = 30, suppressedSet = null },
+) {
+  const cleanHash = String(promptHash || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{16,64}$/.test(cleanHash)) return null;
+  if (await isMediaShaSuppressed(env, suppressedSet, `prompt:${cleanHash}`)) {
+    return null;
+  }
+  const cleanProfile = String(profile || "*").trim();
+  if (!ALLOWED_PROFILES.has(cleanProfile)) return null;
+  const daysNum = Number(ttlDays ?? 30);
+  if (!Number.isFinite(daysNum) || daysNum <= 0) return null;
+  const clampedDays = Math.max(1, Math.min(365, daysNum));
   const now = new Date();
-  const expiresAt = new Date(now.getTime() + Math.max(1, Number(ttlDays || 30)) * 86400_000).toISOString();
+  const expiresAt = new Date(now.getTime() + clampedDays * 86400_000).toISOString();
   const entry = {
-    prompt_hash: String(promptHash),
-    profile: String(profile || "*"),
-    sample_text: String(sampleText || "").slice(0, 300),
-    note: String(note || "").slice(0, 120),
-    added_by: String(addedBy || "").slice(0, 80),
+    prompt_hash: cleanHash,
+    profile: cleanProfile,
+    sample_text: redactSensitiveText(String(sampleText || "")).slice(0, 300),
+    note: redactSensitiveText(String(note || "")).slice(0, 120),
+    added_by: redactSensitiveText(String(addedBy || "")).slice(0, 80),
     created_at: now.toISOString(),
     expires_at: expiresAt,
   };
-  if (memoryAllowlist instanceof Map) {
-    memoryAllowlist.set(entry.prompt_hash, entry);
-  }
   const db = await ensureExtendedSchema(env);
   if (db) {
-    try {
-      await db
-        .prepare(
-          `INSERT INTO prompt_allowlist (prompt_hash, profile, sample_text, note, added_by, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(prompt_hash) DO UPDATE SET
-             profile = excluded.profile,
-             sample_text = excluded.sample_text,
-             note = excluded.note,
-             added_by = excluded.added_by,
-             expires_at = excluded.expires_at`,
-        )
-        .bind(entry.prompt_hash, entry.profile, entry.sample_text, entry.note, entry.added_by, entry.created_at, entry.expires_at)
-        .run();
-    } catch (err) {
-      console.error("feishu_allowlist_write_err", String(err?.message || err));
+    const supCutoffIso = new Date(Date.now() - 30 * 86400_000).toISOString();
+    const res = await db
+      .prepare(
+        `INSERT INTO prompt_allowlist (prompt_hash, profile, sample_text, note, added_by, created_at, expires_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM suppressed_media WHERE sha256 = ? AND created_at >= ?)
+         ON CONFLICT(prompt_hash) DO UPDATE SET
+           profile = excluded.profile,
+           sample_text = excluded.sample_text,
+           note = excluded.note,
+           added_by = excluded.added_by,
+           expires_at = excluded.expires_at`,
+      )
+      .bind(
+        entry.prompt_hash,
+        entry.profile,
+        entry.sample_text,
+        entry.note,
+        entry.added_by,
+        entry.created_at,
+        entry.expires_at,
+        `prompt:${cleanHash}`,
+        supCutoffIso,
+      )
+      .run();
+    const changes = res?.meta?.changes ?? res?.changes;
+    if (changes === 0) return null;
+  }
+  if (memoryAllowlist instanceof Map) {
+    memoryAllowlist.delete(entry.prompt_hash);
+    memoryAllowlist.set(entry.prompt_hash, entry);
+    while (memoryAllowlist.size > MEMORY_ENTITY_CAP) {
+      memoryAllowlist.delete(memoryAllowlist.keys().next().value);
     }
   }
   return entry;
@@ -350,34 +431,59 @@ export async function listActiveAllowlist(env, memoryAllowlist, limit = 10) {
   return [];
 }
 
-export async function getGatewaySetting(env, runtimeState, key, defaultValue = "") {
+export async function getGatewaySetting(env, runtimeState, key, defaultValue = "", options = {}) {
   const cache = runtimeState?.settingsCache;
+  const lastKnown = runtimeState?.lastKnownSettings;
   const now = Date.now();
   if (cache instanceof Map && cache.has(key)) {
     const hit = cache.get(key);
-    if (hit && hit.exp > now) return hit.val;
+    if (hit && hit.exp > now) {
+      return hit.hasOverride ? hit.val : defaultValue;
+    }
   }
   let val = defaultValue;
+  let hasOverride = false;
   const hasD1 = Boolean(env?.AUDIT_DB && typeof env.AUDIT_DB.prepare === "function");
   if (hasD1) {
-    let loadedFromD1 = false;
     try {
       await ensureExtendedSchema(env);
       const row = await env.AUDIT_DB.prepare("SELECT value FROM gateway_settings WHERE key = ? LIMIT 1").bind(key).first();
       if (row && row.value !== undefined) {
         val = String(row.value);
-        loadedFromD1 = true;
+        hasOverride = true;
+      } else if (runtimeState?.memorySettings instanceof Map && runtimeState.memorySettings.has(key)) {
+        val = runtimeState.memorySettings.get(key);
+        hasOverride = true;
       }
-    } catch {
-      // Fall back to memorySettings only if DB query fails (e.g., partial test mock)
+      if (lastKnown instanceof Map) lastKnown.set(key, val);
+      if (cache instanceof Map) cache.set(key, { val, hasOverride, exp: now + 15_000 });
+      return val;
+    } catch (err) {
+      const msg = String(err?.message || err).toLowerCase();
+      if (msg.includes("no such table")) {
+        if (runtimeState?.memorySettings instanceof Map && runtimeState.memorySettings.has(key)) {
+          val = runtimeState.memorySettings.get(key);
+          hasOverride = true;
+        }
+        if (cache instanceof Map) cache.set(key, { val, hasOverride, exp: now + 15_000 });
+        return val;
+      }
+      // Real DB outage: never turn optional content logging ON, never cache outage fallback, retain lastKnown restrictive value
+      if (options?.throwOnDbError) throw err;
+      if (key === "chat_log_allowed") return "false";
+      if (lastKnown instanceof Map && lastKnown.has(key)) return lastKnown.get(key);
+      if (runtimeState?.memorySettings instanceof Map && runtimeState.memorySettings.has(key)) {
+        return runtimeState.memorySettings.get(key);
+      }
+      return val;
     }
-    if (!loadedFromD1 && runtimeState?.memorySettings instanceof Map && runtimeState.memorySettings.has(key)) {
-      val = runtimeState.memorySettings.get(key);
-    }
-  } else if (runtimeState?.memorySettings instanceof Map && runtimeState.memorySettings.has(key)) {
-    val = runtimeState.memorySettings.get(key);
   }
-  if (cache instanceof Map) cache.set(key, { val, exp: now + 15_000 });
+  if (runtimeState?.memorySettings instanceof Map && runtimeState.memorySettings.has(key)) {
+    val = runtimeState.memorySettings.get(key);
+    hasOverride = true;
+  }
+  if (lastKnown instanceof Map) lastKnown.set(key, val);
+  if (cache instanceof Map) cache.set(key, { val, hasOverride, exp: now + 15_000 });
   return val;
 }
 
@@ -406,8 +512,11 @@ export async function setGatewaySettingsBatch(env, runtimeState, entries) {
     if (runtimeState?.memorySettings instanceof Map) {
       runtimeState.memorySettings.set(k, v);
     }
+    if (runtimeState?.lastKnownSettings instanceof Map) {
+      runtimeState.lastKnownSettings.set(k, v);
+    }
     if (runtimeState?.settingsCache instanceof Map) {
-      runtimeState.settingsCache.set(k, { val: v, exp });
+      runtimeState.settingsCache.set(k, { val: v, hasOverride: true, exp });
     }
   }
 }
@@ -465,7 +574,7 @@ export async function getEffectiveSettingsSnapshot(env = {}, runtimeState = null
 export function normalizeBanTarget(entityType = "pixel_user", rawValue = "") {
   const t = String(entityType || "pixel_user").trim().toLowerCase();
   const v = String(rawValue || "").trim().toLowerCase();
-  if (!v || /^sk-/i.test(v) || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(v)) return null;
+  if (!v || /^sk-/i.test(v) || canonicalizeIp(v)) return null;
   if (t === "pixel_user") {
     if (!/^u[a-z0-9_-]{1,40}$/.test(v)) return null;
     return { entityKey: `pixel_user:${v}`, entityType: "pixel_user", entityValue: v };
@@ -484,61 +593,60 @@ export async function upsertBlockedEntity(
 ) {
   const target = normalizeBanTarget(entityType, entityValue);
   if (!target) return null;
+  const hoursNum = Number(ttlHours ?? 0);
+  const daysNum = Number(ttlDays ?? 7);
+  if (!Number.isFinite(hoursNum) || !Number.isFinite(daysNum) || (hoursNum <= 0 && daysNum <= 0)) return null;
   const now = new Date();
   const durationMs =
-    Number(ttlHours) > 0
-      ? Math.max(1, Number(ttlHours)) * 3600_000
-      : Math.max(1, Math.min(3650, Number(ttlDays || 7))) * 86400_000;
+    hoursNum > 0
+      ? Math.max(1, Math.min(87600, hoursNum)) * 3600_000
+      : Math.max(1, Math.min(3650, daysNum)) * 86400_000;
   const expiresAt = new Date(now.getTime() + durationMs).toISOString();
   const entry = {
     entity_key: target.entityKey,
     entity_type: target.entityType,
     entity_value: target.entityValue,
-    reason: String(reason || "").slice(0, 240),
-    added_by: String(addedBy || "").slice(0, 80),
+    reason: redactSensitiveText(String(reason || "")).slice(0, 240),
+    added_by: redactSensitiveText(String(addedBy || "")).slice(0, 80),
     created_at: now.toISOString(),
     expires_at: expiresAt,
   };
-  if (runtimeState?.memoryBans instanceof Map) {
-    runtimeState.memoryBans.set(entry.entity_key, entry);
-  }
-  if (runtimeState) runtimeState.bansCache = null;
   const db = await ensureExtendedSchema(env);
   if (db) {
-    try {
-      await db
-        .prepare(
-          `INSERT INTO blocked_entities (entity_key, entity_type, entity_value, reason, added_by, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(entity_key) DO UPDATE SET
-             reason = excluded.reason,
-             added_by = excluded.added_by,
-             expires_at = excluded.expires_at`,
-        )
-        .bind(entry.entity_key, entry.entity_type, entry.entity_value, entry.reason, entry.added_by, entry.created_at, entry.expires_at)
-        .run();
-    } catch (err) {
-      console.error("feishu_ban_write_err", String(err?.message || err));
+    await db
+      .prepare(
+        `INSERT INTO blocked_entities (entity_key, entity_type, entity_value, reason, added_by, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(entity_key) DO UPDATE SET
+           reason = excluded.reason,
+           added_by = excluded.added_by,
+           expires_at = excluded.expires_at`,
+      )
+      .bind(entry.entity_key, entry.entity_type, entry.entity_value, entry.reason, entry.added_by, entry.created_at, entry.expires_at)
+      .run();
+  }
+  if (runtimeState?.memoryBans instanceof Map) {
+    runtimeState.memoryBans.delete(entry.entity_key);
+    runtimeState.memoryBans.set(entry.entity_key, entry);
+    while (runtimeState.memoryBans.size > MEMORY_ENTITY_CAP) {
+      runtimeState.memoryBans.delete(runtimeState.memoryBans.keys().next().value);
     }
   }
+  if (runtimeState) runtimeState.bansCache = null;
   return entry;
 }
 
 export async function removeBlockedEntity(env, runtimeState, { entityType = "pixel_user", entityValue = "" } = {}) {
   const target = normalizeBanTarget(entityType, entityValue);
   if (!target) return false;
+  const db = await ensureExtendedSchema(env);
+  if (db) {
+    await db.prepare("DELETE FROM blocked_entities WHERE entity_key = ?").bind(target.entityKey).run();
+  }
   if (runtimeState?.memoryBans instanceof Map) {
     runtimeState.memoryBans.delete(target.entityKey);
   }
   if (runtimeState) runtimeState.bansCache = null;
-  const db = await ensureExtendedSchema(env);
-  if (db) {
-    try {
-      await db.prepare("DELETE FROM blocked_entities WHERE entity_key = ?").bind(target.entityKey).run();
-    } catch (err) {
-      console.error("feishu_ban_delete_err", String(err?.message || err));
-    }
-  }
   return true;
 }
 
@@ -573,13 +681,16 @@ export async function listActiveBans(env, runtimeState = null, limit = 50) {
   return rows.slice(0, limit);
 }
 
-export async function findMatchingBan(env, runtimeState, imageMeta = [], endUserId = "") {
-  const pixelUsers = extractPixelUsers(Array.isArray(imageMeta) ? imageMeta : []).map((u) => u.toLowerCase());
-  const extUid = String(endUserId || "").trim().toLowerCase();
-  if (pixelUsers.length === 0 && !extUid) return null;
-
+export async function findMatchingBan(env, runtimeState, imageMeta = [], endUserIds = "", options = {}) {
+  const pixelUsers = extractPixelUsers(Array.isArray(imageMeta) ? imageMeta : [], env).map((u) => u.toLowerCase());
+  const rawUids = Array.isArray(endUserIds) ? endUserIds : [endUserIds];
   const candidateValues = new Set(pixelUsers);
-  if (extUid) candidateValues.add(extUid);
+  for (const id of rawUids) {
+    const clean = String(id || "").trim().toLowerCase();
+    if (clean) candidateValues.add(clean);
+  }
+  if (candidateValues.size === 0) return null;
+
   const candidateKeys = [];
   for (const val of candidateValues) {
     candidateKeys.push(`pixel_user:${val}`, `user_id:${val}`);
@@ -589,6 +700,7 @@ export async function findMatchingBan(env, runtimeState, imageMeta = [], endUser
   const nowIso = new Date().toISOString();
   const db = env?.AUDIT_DB;
   if (db && typeof db.prepare === "function") {
+    let dbQueriedAuthoritatively = false;
     try {
       await ensureExtendedSchema(env);
       const placeholders = candidateKeys.map(() => "?").join(", ");
@@ -601,9 +713,17 @@ export async function findMatchingBan(env, runtimeState, imageMeta = [], endUser
         )
         .bind(...candidateKeys, nowIso)
         .first();
+      dbQueriedAuthoritatively = true;
       if (direct) return direct;
-    } catch {
-      // Fallback to list/memory check if mock D1 only implements SELECT list
+    } catch (err) {
+      const msg = String(err?.message || err).toLowerCase();
+      if (!msg.includes("no such table") && options?.throwOnDbError) {
+        throw err;
+      }
+      dbQueriedAuthoritatively = false;
+    }
+    if (dbQueriedAuthoritatively) {
+      return null;
     }
   }
 
@@ -613,54 +733,76 @@ export async function findMatchingBan(env, runtimeState, imageMeta = [], endUser
       if (hit && hit.expires_at > nowIso) return hit;
     }
   }
-
-  // Secondary compatibility check if a custom D1 mock returns rows only via listActiveBans
-  if (db && typeof db.prepare === "function") {
-    const bans = await listActiveBans(env, runtimeState, 100);
-    for (const b of bans || []) {
-      const bt = String(b.entity_type || "");
-      const bv = String(b.entity_value || "").toLowerCase();
-      if (!bv) continue;
-      if ((bt === "pixel_user" || bt === "user_id") && candidateValues.has(bv)) return b;
-    }
-  }
   return null;
 }
 
-async function claimEventOnce(env, runtimeState, eventId) {
-  if (!eventId) return true;
-  const seen = runtimeState?.seenEvents;
-  if (seen instanceof Set) {
-    if (seen.has(eventId)) return false;
-    seen.add(eventId);
-    if (seen.size > 500) {
-      const first = seen.values().next().value;
-      seen.delete(first);
-    }
+async function claimProcessedEvent(env, runtimeState, eventKey) {
+  if (!eventKey) return { claimed: false, dbError: false };
+  if (runtimeState?.seenEvents instanceof Set && runtimeState.seenEvents.has(eventKey)) {
+    return { claimed: false, dbError: false };
+  }
+  if (runtimeState?.inflightEvents instanceof Set && runtimeState.inflightEvents.has(eventKey)) {
+    return { claimed: false, dbError: false };
+  }
+  if (runtimeState?.inflightEvents instanceof Set) {
+    runtimeState.inflightEvents.add(eventKey);
   }
   const db = await ensureExtendedSchema(env);
   if (db) {
     try {
       const res = await db
         .prepare("INSERT OR IGNORE INTO feishu_events (event_id, created_at) VALUES (?, ?)")
-        .bind(eventId, new Date().toISOString())
+        .bind(eventKey, new Date().toISOString())
         .run();
-      const changes = res?.meta?.changes;
-      if (typeof changes === "number" && changes === 0) return false;
-      if (Math.random() < 0.05) {
-        const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString();
-        await db.prepare("DELETE FROM feishu_events WHERE created_at < ?").bind(cutoff).run().catch(() => {});
+      const changes = res?.meta?.changes ?? res?.changes;
+      if (changes === 0) {
+        if (runtimeState?.inflightEvents instanceof Set) runtimeState.inflightEvents.delete(eventKey);
+        if (runtimeState?.seenEvents instanceof Set) runtimeState.seenEvents.add(eventKey);
+        return { claimed: false, dbError: false };
       }
-    } catch {
-      // Fall through if mock DB rejects OR IGNORE
+    } catch (err) {
+      const msg = String(err?.message || err).toLowerCase();
+      if (!msg.includes("no such table")) {
+        if (runtimeState?.inflightEvents instanceof Set) runtimeState.inflightEvents.delete(eventKey);
+        return { claimed: false, dbError: true };
+      }
     }
   }
-  return true;
+  return { claimed: true, dbError: false };
+}
+
+function finalizeClaimedEvent(runtimeState, eventKey) {
+  if (!eventKey) return;
+  if (runtimeState?.inflightEvents instanceof Set) {
+    runtimeState.inflightEvents.delete(eventKey);
+  }
+  const seen = runtimeState?.seenEvents;
+  if (seen instanceof Set) {
+    seen.add(eventKey);
+    while (seen.size > 500) {
+      seen.delete(seen.values().next().value);
+    }
+  }
+}
+
+async function releaseClaimedEvent(env, runtimeState, eventKey) {
+  if (!eventKey) return;
+  if (runtimeState?.inflightEvents instanceof Set) runtimeState.inflightEvents.delete(eventKey);
+  if (runtimeState?.seenEvents instanceof Set) runtimeState.seenEvents.delete(eventKey);
+  const db = env?.AUDIT_DB;
+  if (db && typeof db.prepare === "function") {
+    try {
+      await db.prepare("DELETE FROM feishu_events WHERE event_id = ?").bind(eventKey).run();
+    } catch {
+      // Ignore rollback error on mock DBs
+    }
+  }
 }
 
 export async function getFeishuTenantToken(env, runtimeState) {
   const cfg = parseFeishuConfig(env);
   if (!cfg.appId || !cfg.appSecret) return "";
+  if (!isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return "";
   const cacheKey = `${cfg.feishuApiBase}|${cfg.appId}`;
   const cached = (runtimeState?.tokenCache || TOKEN_CACHE).get(cacheKey);
   if (cached && cached.exp > Date.now() + 300_000) return cached.token;
@@ -673,6 +815,7 @@ export async function getFeishuTenantToken(env, runtimeState) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ app_id: cfg.appId, app_secret: cfg.appSecret }),
       signal: ac.signal,
+      redirect: "error",
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.tenant_access_token) return "";
@@ -689,43 +832,27 @@ export async function getFeishuTenantToken(env, runtimeState) {
   }
 }
 
-async function uploadPreviewImageForCard(env, verdict, tenantToken, cfg) {
-  if (!tenantToken) return "";
+async function uploadPreviewImageForCard(env, runtimeState, verdict, tenantToken, cfg) {
+  if (!tenantToken || !isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return "";
+  const inline = Array.isArray(verdict?.previewImages) ? verdict.previewImages[0] : null;
+  if (!inline?.data) return "";
+
   let imgBytes = null;
   let mimeType = "image/png";
+  try {
+    imgBytes = base64ToUint8(inline.data);
+    mimeType = inline.mimeType || "image/png";
+  } catch {
+    imgBytes = null;
+  }
+  const MAX_FEISHU_PREVIEW_BYTES = 2 * 1024 * 1024;
+  if (!imgBytes || imgBytes.byteLength === 0 || imgBytes.byteLength > MAX_FEISHU_PREVIEW_BYTES) return "";
 
-  const inline = Array.isArray(verdict?.previewImages) ? verdict.previewImages[0] : null;
-  if (inline?.data) {
-    try {
-      imgBytes = base64ToUint8(inline.data);
-      mimeType = inline.mimeType || "image/png";
-    } catch {
-      imgBytes = null;
-    }
+  const fullSha = inline.fullSha256 || (await sha256FullHexBytes(imgBytes).catch(() => ""));
+  if (!fullSha || (await isMediaShaSuppressed(env, runtimeState?.suppressedMedia || null, fullSha))) {
+    return "";
   }
 
-  if (!imgBytes) {
-    const metaUrl = Array.isArray(verdict?.imageMeta)
-      ? verdict.imageMeta.find((m) => m?.source === "url" && m?.url)?.url || ""
-      : "";
-    if (metaUrl && isSafePublicImageUrl(metaUrl, false)) {
-      const fetched = await fetchSafePublicBinary(metaUrl, {
-        maxBytes: 2 * 1024 * 1024,
-        timeoutMs: 2500,
-        allowInsecure: false,
-        ossThumbWidth: 512,
-      });
-      if (fetched.ok && fetched.bytes) {
-        const sniffed = detectImageMimeFromBytes(fetched.bytes);
-        if (sniffed) {
-          imgBytes = fetched.bytes;
-          mimeType = sniffed;
-        }
-      }
-    }
-  }
-
-  if (!imgBytes || imgBytes.byteLength === 0) return "";
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 2500);
   try {
@@ -737,6 +864,7 @@ async function uploadPreviewImageForCard(env, verdict, tenantToken, cfg) {
       headers: { Authorization: `Bearer ${tenantToken}` },
       body: fd,
       signal: ac.signal,
+      redirect: "error",
     });
     const data = await res.json().catch(() => null);
     return data?.data?.image_key || "";
@@ -765,6 +893,7 @@ export async function sendFeishuCard(env, runtimeState, { receiveId, receiveIdTy
     ? { msg_type: "interactive", content: JSON.stringify(card) }
     : { receive_id: targetId, msg_type: "interactive", content: JSON.stringify(card) };
 
+  if (!isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return { ok: false, error: "insecure_feishu_api_base" };
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 4000);
   try {
@@ -776,6 +905,7 @@ export async function sendFeishuCard(env, runtimeState, { receiveId, receiveIdTy
       },
       body: JSON.stringify(payload),
       signal: ac.signal,
+      redirect: "error",
     });
     const data = await res.json().catch(() => null);
     return { ok: res.ok && data?.code === 0, status: res.status, data };
@@ -811,14 +941,18 @@ export function buildAlertCard({ env, requestUrl, decision, verdict, pathname, p
         : `⚠️ AI-Guard 审核异常 (${decision})`;
 
   const scoreStr = typeof verdict?.score === "number" ? verdict.score.toFixed(2) : "0.00";
-  const pixelUsers = extractPixelUsers(verdict?.imageMeta || []);
-  const endUid = String(verdict?.endUserId || "").trim();
-  const fieldsText = Array.isArray(verdict?.fields) ? verdict.fields.join(", ") : "-";
-  const promptSnippet = redactSensitiveText(String(verdict?.promptText || "").trim()).slice(0, 320);
+  const hardSuppressText = isHardSuppressedAudit(verdict, decision, env);
+  const pixelUsers = extractPixelUsers(verdict?.imageMeta || [], env);
+  const endUid = redactSensitiveText(String(verdict?.endUserId || "").trim()).slice(0, 64);
+  const safeFields = Array.isArray(verdict?.fields)
+    ? verdict.fields.slice(0, 12).map((f) => redactSensitiveText(String(f)))
+    : [];
+  const fieldsText = !hardSuppressText && safeFields.length > 0 ? safeFields.join(", ") : "-";
+  const promptSnippet = hardSuppressText ? "" : redactSensitiveText(String(verdict?.promptText || "").trim()).slice(0, 320);
 
   const lines = [
-    `**路径**：\`${escapeFeishuCode(pathname, 160)}\`　｜　**模型**：\`${escapeFeishuCode(verdict?.model || "(未填)", 100)}\``,
-    `**分类**：\`${escapeFeishuCode(verdict?.category || "-", 80)}\` (${scoreStr})　｜　**耗时**：\`${verdict?.latencyMs || 0}ms\``,
+    `**路径**：\`${escapeFeishuCode(redactSensitiveText(pathname), 160)}\`　｜　**模型**：\`${escapeFeishuCode(redactSensitiveText(verdict?.model || "(未填)"), 100)}\``,
+    `**分类**：\`${escapeFeishuCode(redactSensitiveText(verdict?.category || "-"), 80)}\` (${scoreStr})　｜　**耗时**：\`${verdict?.latencyMs || 0}ms\``,
   ];
   if (pixelUsers.length > 0 || endUid) {
     const tags = [
@@ -833,10 +967,13 @@ export function buildAlertCard({ env, requestUrl, decision, verdict, pathname, p
   if (promptSnippet) {
     lines.push(`**内容摘录**：\n> ${escapeFeishuMd(promptSnippet, 320).replace(/\n+/g, "\n> ")}`);
   }
-  if (verdict?.error) {
-    lines.push(`**错误细节**：\`${escapeFeishuCode(verdict.error, 260)}\``);
+  if (verdict?.error || hardSuppressText) {
+    const errOut = hardSuppressText
+      ? resolveFixedSuppressedError(verdict, decision, env)
+      : redactSensitiveText(String(verdict.error));
+    lines.push(`**错误细节**：\`${escapeFeishuCode(errOut, 260)}\``);
   }
-  lines.push(`*时间：${fmtChinaTime()} · 审核方：${escapeFeishuCode(verdict?.provider || "-", 60)}*`);
+  lines.push(`*时间：${fmtChinaTime()} · 审核方：${escapeFeishuCode(redactSensitiveText(verdict?.provider || "-"), 60)}*`);
 
   const elements = [{ tag: "markdown", content: lines.join("\n") }];
   if (imageKey) {
@@ -866,7 +1003,9 @@ export function buildAlertCard({ env, requestUrl, decision, verdict, pathname, p
   ];
 
   const primaryUid = pixelUsers[0] || endUid;
-  const queryTarget = primaryUid || pathname;
+  const safePathShort = redactSensitiveText(String(pathname || "")).replace(/[\r\n\t]/g, " ").slice(0, 160);
+  const safeCat = redactSensitiveText(String(verdict?.category || "-")).replace(/[\r\n\t]/g, " ").slice(0, 64);
+  const queryTarget = primaryUid || safePathShort;
   cols.push({
     tag: "column",
     width: "auto",
@@ -880,7 +1019,7 @@ export function buildAlertCard({ env, requestUrl, decision, verdict, pathname, p
     ],
   });
 
-  if (decision === "blocked" && verdict?.promptHash) {
+  if (decision === "blocked" && !hardSuppressText && verdict?.promptHash) {
     cols.push({
       tag: "column",
       width: "auto",
@@ -897,7 +1036,7 @@ export function buildAlertCard({ env, requestUrl, decision, verdict, pathname, p
                 promptHash: verdict.promptHash,
                 profile: profile || "strict_media",
                 sample: promptSnippet.slice(0, 120),
-                summary: `${pathname} · ${verdict?.category || "-"} (${scoreStr})`,
+                summary: `${safePathShort} · ${safeCat} (${scoreStr})`,
               },
             },
           ],
@@ -913,7 +1052,7 @@ export function buildAlertCard({ env, requestUrl, decision, verdict, pathname, p
     config: { wide_screen_mode: true },
     header: {
       template,
-      title: { tag: "plain_text", content: `${titlePrefix} · ${verdict?.category || "-"}` },
+      title: { tag: "plain_text", content: `${titlePrefix} · ${safeCat}` },
     },
     body: { elements },
   };
@@ -927,8 +1066,8 @@ export async function sendFeishuAlertCard(env, runtimeState, { requestUrl, decis
     const token = await getFeishuTenantToken(env, runtimeState);
     if (!token) return;
     const imageKey =
-      decision === "blocked" && !isMinorCsamVerdict(verdict, env)
-        ? await uploadPreviewImageForCard(env, verdict, token, cfg)
+      decision === "blocked" && !shouldSuppressAuditMedia(verdict, decision, env)
+        ? await uploadPreviewImageForCard(env, runtimeState, verdict, token, cfg)
         : "";
     const card = buildAlertCard({ env, requestUrl, decision, verdict, pathname, profile, imageKey });
     await sendFeishuCard(env, runtimeState, { card });
@@ -977,6 +1116,9 @@ export async function handleFeishuOAuthCallback(request, env) {
   if (!cfg.appId || !cfg.appSecret || !cfg.sessionSecret) {
     return new Response("Feishu app credentials not configured", { status: 503 });
   }
+  if (!isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) {
+    return new Response("Insecure Feishu API endpoint", { status: 502 });
+  }
   const url = new URL(request.url);
   const code = url.searchParams.get("code") || "";
   const state = url.searchParams.get("state") || "";
@@ -1005,21 +1147,23 @@ export async function handleFeishuOAuthCallback(request, env) {
       code,
       redirect_uri: redirectUri,
     }),
+    redirect: "error",
   });
   const tokenData = await tokenRes.json().catch(() => null);
   const userAccessToken = tokenData?.access_token || tokenData?.data?.access_token || "";
   if (!tokenRes.ok || !userAccessToken) {
-    return new Response(
-      `Feishu OAuth token exchange failed (${tokenRes.status}): ${JSON.stringify(tokenData)}`,
-      { status: 502 },
-    );
+    return new Response("Feishu OAuth token exchange failed", { status: 502 });
   }
 
   const userRes = await fetch(`${cfg.feishuApiBase}/open-apis/authen/v1/user_info`, {
     method: "GET",
     headers: { Authorization: `Bearer ${userAccessToken}` },
+    redirect: "error",
   });
   const userJson = await userRes.json().catch(() => null);
+  if (!userRes.ok || (userJson?.code !== undefined && userJson.code !== 0)) {
+    return new Response("Feishu user_info lookup failed", { status: 502 });
+  }
   const user = userJson?.data?.user_info || userJson?.data || {};
   const unionId = String(user.union_id || "").trim();
   const openId = String(user.open_id || "").trim();
@@ -1054,6 +1198,21 @@ export async function handleFeishuOAuthCallback(request, env) {
 export function handleFeishuLogout(request, env = {}) {
   const url = new URL(request.url);
   const cfg = parseFeishuConfig(env);
+  const allowedOrigins = new Set([url.origin]);
+  if (cfg.panelOrigin) allowedOrigins.add(cfg.panelOrigin);
+  const originHdr = String(request.headers.get("origin") || "").trim().replace(/\/+$/, "");
+  const refererHdr = String(request.headers.get("referer") || "").trim();
+  let sourceOrigin = originHdr;
+  if (!sourceOrigin && refererHdr) {
+    try {
+      sourceOrigin = new URL(refererHdr).origin;
+    } catch {
+      sourceOrigin = "";
+    }
+  }
+  if (sourceOrigin && !allowedOrigins.has(sourceOrigin)) {
+    return Response.json({ error: { message: "Cross-origin logout rejected", code: "csrf_origin_mismatch" } }, { status: 403 });
+  }
   const isHttps = url.protocol === "https:" || cfg.panelOrigin.startsWith("https://");
   return Response.json(
     { ok: true },
@@ -1099,8 +1258,10 @@ function buildInfoCard({ title, template = "blue", markdown, imageKey = "", butt
 }
 
 /** Upload raw image bytes to Feishu im/v1/images to embed a thumbnail inside interactive cards. */
-async function uploadImageBytesToFeishu(imgBytes, mimeType, tenantToken, cfg) {
-  if (!imgBytes || imgBytes.byteLength === 0 || !tenantToken) return "";
+async function uploadImageBytesToFeishu(env, runtimeState, imgBytes, mimeType, tenantToken, cfg) {
+  if (!imgBytes || imgBytes.byteLength === 0 || !tenantToken || !isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return "";
+  const sha = await sha256FullHexBytes(imgBytes).catch(() => "");
+  if (!sha || (await isMediaShaSuppressed(env, runtimeState?.suppressedMedia || null, sha))) return "";
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 2500);
   try {
@@ -1112,6 +1273,7 @@ async function uploadImageBytesToFeishu(imgBytes, mimeType, tenantToken, cfg) {
       headers: { Authorization: `Bearer ${tenantToken}` },
       body: fd,
       signal: ac.signal,
+      redirect: "error",
     });
     const data = await res.json().catch(() => null);
     return data?.data?.image_key || "";
@@ -1145,13 +1307,10 @@ export async function sendFeishuReviewCard(
 
   let imageKey = "";
   if (imageSha) {
-    const stored = await readAuditImage(env, memoryImages, imageSha).catch(() => null);
+    const stored = await readAuditImage(env, memoryImages, imageSha, runtimeState?.suppressedMedia || null).catch(() => null);
     if (stored?.bytes) {
-      imageKey = await uploadImageBytesToFeishu(stored.bytes, stored.mimeType || "image/png", token, cfg);
+      imageKey = await uploadImageBytesToFeishu(env, runtimeState, stored.bytes, stored.mimeType || "image/png", token, cfg);
     }
-  }
-  if (!imageKey && imageUrl && isSafePublicImageUrl(imageUrl, false)) {
-    imageKey = await uploadPreviewImageForCard(env, { imageMeta: [{ source: "url", url: imageUrl }] }, token, cfg);
   }
 
   const cardButtons = Array.isArray(buttons)
@@ -1191,9 +1350,9 @@ export async function sendFeishuReviewCard(
   }
 
   const card = buildInfoCard({
-    title: String(title || "🤖 AI-Guard 子代理复审报告").slice(0, 120),
+    title: redactSensitiveText(String(title || "🤖 AI-Guard 子代理复审报告")).slice(0, 120),
     template: ["blue", "red", "orange", "green", "indigo", "wathet", "grey"].includes(template) ? template : "indigo",
-    markdown: String(markdown || "-"),
+    markdown: redactSensitiveText(String(markdown || "-")),
     imageKey,
     buttons: cardButtons,
   });
@@ -1230,11 +1389,17 @@ async function buildStatsCard(env, runtimeState, memoryLogs, requestUrl) {
   const chatLogAll = (await getGatewaySetting(env, runtimeState, "chat_log_allowed", String(env?.CHAT_LOG_ALLOWED || "false").toLowerCase())) === "true";
   const allowRows = await listActiveAllowlist(env, runtimeState?.memoryAllowlist, 100);
   const panelUrl = getPanelEntryUrl(env, requestUrl);
+  const storageLabel =
+    env?.AUDIT_DB?.isSqlite || String(env?.SQLITE_DB_PATH || "").trim()
+      ? "SQLite (WAL)"
+      : res?.source === "d1"
+        ? "Cloudflare D1"
+        : "Memory";
   const md = [
-    `**存储引擎**：\`${res?.source === "d1" ? "Cloudflare D1" : "Memory"}\`　｜　**近24小时事件**：\`${s.last24h ?? 0}\``,
-    `**累计落库**：\`${s.total ?? 0}\`　｜　**拦截**：\`${s.blocked ?? 0}\`　｜　**降级/报错**：\`${s.special ?? 0}\``,
-    `**对话审核**：\`${chatMode === "paused" ? "⏸️ 已暂停" : "🟢 运行中"}\`　｜　**200全量日志**：\`${chatLogAll ? "📝 已开启" : "🛡️ 仅异常"}\``,
-    `**活跃加白项**：\`${allowRows.length}\`　｜　**隐私策略**：\`正常零留痕 · 敏感自动脱敏 · 3天销毁\``,
+    `**存储引擎**：\`${storageLabel}\`　｜　**近24小时事件**：\`${s.last24h ?? 0}\``,
+    `**留存事件**：\`${s.total ?? 0}\`　｜　**拦截**：\`${s.blocked ?? 0}\`　｜　**RiskWatch**：\`${s.riskWatch ?? 0}\`　｜　**异常**：\`${s.special ?? 0}\``,
+    `**对话审核**：\`${chatMode === "paused" ? "⏸️ 已暂停" : "🟢 运行中"}\`　｜　**200全量日志**：\`${chatLogAll ? "📝 已开启" : "🛡️ 零留痕"}\``,
+    `**活跃加白项**：\`${allowRows.length}\`　｜　**隐私策略**：\`正常零留痕 · 敏感自动脱敏 · 定时物理销毁\``,
   ].join("\n");
 
   const toggleBtn =
@@ -1282,10 +1447,14 @@ async function buildStatsCard(env, runtimeState, memoryLogs, requestUrl) {
   });
 }
 
-async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { replyToMessageId, text }) {
+async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { replyToMessageId, receiveId, receiveIdType, text }) {
   const cmd = String(text || "").trim();
   const lower = cmd.toLowerCase();
   const panelUrl = getPanelEntryUrl(env, requestUrl);
+  const sendReply = (card) =>
+    receiveId
+      ? sendFeishuCard(env, runtimeState, { receiveId, receiveIdType, card })
+      : sendFeishuCard(env, runtimeState, { replyToMessageId, card });
 
   if (!cmd || lower === "help" || cmd === "帮助" || cmd === "?" || cmd === "？" || cmd === "/help") {
     const card = buildInfoCard({
@@ -1296,12 +1465,12 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         "- **`统计`** / **`状态`**：查看近24小时审核概况与对话开关",
         "- **`拦截`**：查看最近 5 条违规拦截记录",
         "- **`失败`**：查看最近 5 条上游失败 / 降级记录",
-        "- **`查 u24287`** 或 **`查 <关键词>`**：按 UID / 任务ID / 提示词检索日志",
+        "- **`查 u10001`** 或 **`查 <关键词>`**：按 UID / 任务ID / 提示词检索日志",
         "- **`白名单`**：查看生效中的 30 天加白条目",
         "- **`暂停对话审核`** / **`开启对话审核`**：远程切换 `chat_strict` 开关（视频/生图审核保持运行）",
-        "- **`开启200日志`** / **`关闭200日志`**：切换是否将正常放行的 200 对话记录写入 D1",
+        "- **`开启200日志`** / **`关闭200日志`**：切换是否将正常放行的 200 对话记录写入数据库",
         "- **`阈值`** / **`封禁列表`**：查看当前动态审核阈值与封禁用户",
-        "- **`封禁 u24287 [天数]`** / **`解封 u24287`**：在网关层封禁或解封指定 Pixel UID",
+        "- **`封禁 u10001 [天数]`** / **`解封 u10001`**：在网关层封禁或解封指定 UID",
         "- **`面板`**：获取免登控制台快捷入口",
       ].join("\n"),
       buttons: [
@@ -1319,13 +1488,13 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
   if (cmd === "统计" || cmd === "状态" || lower === "stats" || lower === "/stats") {
     const card = await buildStatsCard(env, runtimeState, memoryLogs, requestUrl);
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1343,7 +1512,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1362,7 +1531,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1381,7 +1550,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1391,35 +1560,35 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
       ? list.map((x) => `- \`${x.prompt_hash.slice(0, 12)}\` [${x.profile}] ${x.sample_text || "(图片/内容)"}\n  过期：${fmtChinaTime(x.expires_at)}`).join("\n")
       : "当前暂无有效加白条目。";
     const card = buildInfoCard({ title: "✅ 生效中的 Prompt 白名单", template: "green", markdown: md });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
   if (cmd === "暂停对话审核" || cmd === "关闭对话审核") {
     await setGatewaySetting(env, runtimeState, "chat_moderation", "paused");
     const card = await buildStatsCard(env, runtimeState, memoryLogs, requestUrl);
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
   if (cmd === "开启对话审核" || cmd === "恢复对话审核") {
     await setGatewaySetting(env, runtimeState, "chat_moderation", "active");
     const card = await buildStatsCard(env, runtimeState, memoryLogs, requestUrl);
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
   if (cmd === "开启200日志" || cmd === "开启全量日志") {
     await setGatewaySetting(env, runtimeState, "chat_log_allowed", "true");
     const card = await buildStatsCard(env, runtimeState, memoryLogs, requestUrl);
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
   if (cmd === "关闭200日志" || cmd === "仅记录异常日志" || cmd === "关闭全量日志") {
     await setGatewaySetting(env, runtimeState, "chat_log_allowed", "false");
     const card = await buildStatsCard(env, runtimeState, memoryLogs, requestUrl);
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1447,7 +1616,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1462,7 +1631,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
           .join("\n")
       : "当前暂无生效中的封禁用户。";
     const card = buildInfoCard({ title: "🚫 当前生效的边缘封禁名单", template: "red", markdown: md });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1480,7 +1649,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
     });
     if (!entry) {
       const card = buildInfoCard({ title: "❌ 封禁目标不合法", template: "red", markdown: `不允许封禁 \`${uid}\`（禁止封禁服务器 IP 或共享 Key）。` });
-      await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+      await sendReply(card);
       return;
     }
     const card = buildInfoCard({
@@ -1496,7 +1665,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1510,7 +1679,7 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
       template: "green",
       markdown: `已将用户 \`${uid}\` 从网关层封禁名单移除，可正常提交请求。`,
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
@@ -1519,9 +1688,9 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
   if (queryStr) {
     const res = await queryAuditLogs(env, memoryLogs, new URLSearchParams({ q: queryStr, limit: "5" }));
     const card = buildInfoCard({
-      title: `🔍 检索：${queryStr}`,
+      title: `🔍 检索：${redactSensitiveText(queryStr).slice(0, 60)}`,
       template: "wathet",
-      markdown: formatLogListMarkdown(res?.items, `关键字 \`${queryStr}\` 命中 **${res?.filtered ?? 0}** 条：`),
+      markdown: formatLogListMarkdown(res?.items, `关键字 \`${escapeFeishuCode(redactSensitiveText(queryStr), 60)}\` 命中 **${res?.filtered ?? 0}** 条：`),
       buttons: [
         {
           tag: "button",
@@ -1531,11 +1700,11 @@ async function processBotCommand(env, runtimeState, memoryLogs, requestUrl, { re
         },
       ],
     });
-    await sendFeishuCard(env, runtimeState, { replyToMessageId, card });
+    await sendReply(card);
     return;
   }
 
-  await processBotCommand(env, runtimeState, memoryLogs, requestUrl, { replyToMessageId, text: "help" });
+  await processBotCommand(env, runtimeState, memoryLogs, requestUrl, { replyToMessageId, receiveId, receiveIdType, text: "help" });
 }
 
 async function verifyFeishuSignatureHeader(request, rawText, encryptKey) {
@@ -1590,6 +1759,18 @@ export async function handleFeishuWebhook(request, env, ctx, runtimeState, memor
     return Response.json({ error: { message: "Invalid JSON body" } }, { status: 400 });
   }
 
+  if (body.encrypt && !body.header && !body.type) {
+    return Response.json(
+      {
+        error: {
+          message: "Encrypted Feishu webhook payload is not supported; configure FEISHU_ENCRYPT_KEY for header signature verification without payload encryption",
+          code: "encrypted_webhook_unsupported",
+        },
+      },
+      { status: 400 },
+    );
+  }
+
   const incomingToken = String(body.token || body?.header?.token || "").trim();
   if (!(await timingSafeStrEqual(cfg.verificationToken, incomingToken))) {
     return Response.json({ error: { message: "Invalid verification token" } }, { status: 401 });
@@ -1601,6 +1782,13 @@ export async function handleFeishuWebhook(request, env, ctx, runtimeState, memor
 
   const eventType = String(body?.header?.event_type || "").trim();
   const eventId = String(body?.header?.event_id || "").trim();
+  const rawCreateTime = String(body?.header?.create_time || body?.event?.message?.create_time || "").trim();
+  if (rawCreateTime && /^\d{10,13}$/.test(rawCreateTime)) {
+    const evtMs = rawCreateTime.length === 10 ? Number(rawCreateTime) * 1000 : Number(rawCreateTime);
+    if (Number.isFinite(evtMs) && Math.abs(Date.now() - evtMs) > 300_000) {
+      return Response.json({ error: { message: "Stale Feishu event create_time" } }, { status: 401 });
+    }
+  }
 
   if (eventType === "card.action.trigger") {
     const op = body?.event?.operator || {};
@@ -1622,160 +1810,200 @@ export async function handleFeishuWebhook(request, env, ctx, runtimeState, memor
       "unban_pixel_user",
       "unban_user",
     ]);
-    if (eventId && MUTATING_CARD_ACTIONS.has(action)) {
-      const claimed = await claimEventOnce(env, runtimeState, `card:${eventId}`);
-      if (!claimed) {
+    const cardEventKey = eventId ? `card:${eventId}` : "";
+    let cardClaimed = false;
+    if (MUTATING_CARD_ACTIONS.has(action)) {
+      if (!cardEventKey) {
+        return Response.json({ toast: { type: "error", content: "缺少事件ID，拒绝变更操作" } }, { status: 400 });
+      }
+      const claim = await claimProcessedEvent(env, runtimeState, cardEventKey);
+      if (claim.dbError) {
+        return Response.json({ toast: { type: "error", content: "去重存储暂不可用，请稍后重试" } }, { status: 503 });
+      }
+      if (!claim.claimed) {
         return Response.json({ toast: { type: "info", content: "该操作已处理，请勿重复提交" } });
       }
+      cardClaimed = true;
     }
 
-    if (action === "allowlist_prompt" && val.promptHash) {
-      await upsertPromptAllowlist(env, runtimeState?.memoryAllowlist, {
-        promptHash: val.promptHash,
-        profile: val.profile || "strict_media",
-        sampleText: val.sample || "",
-        note: "Feishu card allowlist",
-        addedBy: operatorUnion || operatorOpen,
-        ttlDays: 30,
-      });
-      const updatedCard = buildInfoCard({
-        title: "✅ 已加白放行 (30天)",
-        template: "green",
-        markdown: `**原因/来源**：${val.summary || "-"}\n**摘要**：${val.sample || "-"}\n**Hash**：\`${String(val.promptHash).slice(0, 16)}\`\n*操作人已确认放行，后续同类提交将直接通过。*`,
-        buttons: [
-          {
-            tag: "button",
-            type: "primary",
-            text: { tag: "plain_text", content: "打开审核面板" },
-            behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
-          },
-        ],
-      });
-      return Response.json({
-        toast: { type: "success", content: "已加白 30 天，同类内容将直接放行" },
-        card: updatedCard,
-      });
-    }
-
-    if (action === "set_chat_moderation") {
-      const nextVal = val.value === "paused" ? "paused" : "active";
-      await setGatewaySetting(env, runtimeState, "chat_moderation", nextVal);
-      const updatedCard = await buildStatsCard(env, runtimeState, memoryLogs, request.url);
-      return Response.json({
-        toast: {
-          type: "success",
-          content: nextVal === "paused" ? "已暂停对话审核（视频/生图仍开启）" : "已恢复对话审核",
-        },
-        card: updatedCard,
-      });
-    }
-
-    if (action === "set_chat_log_allowed") {
-      const nextVal = val.value === "true" ? "true" : "false";
-      await setGatewaySetting(env, runtimeState, "chat_log_allowed", nextVal);
-      const updatedCard = await buildStatsCard(env, runtimeState, memoryLogs, request.url);
-      return Response.json({
-        toast: {
-          type: "success",
-          content: nextVal === "true" ? "已开启 200 对话全量日志写入 D1" : "已切回仅记录拦截/异常日志",
-        },
-        card: updatedCard,
-      });
-    }
-
-    if (action === "adjust_threshold" && val.key) {
-      const check = validateDynamicSettingUpdate(val.key, val.value);
-      if (!check.ok) {
-        return Response.json({ toast: { type: "error", content: check.error } });
+    let cardCommitted = false;
+    try {
+      if (action === "allowlist_prompt" && val.promptHash) {
+        const added = await upsertPromptAllowlist(env, runtimeState?.memoryAllowlist, {
+          promptHash: val.promptHash,
+          profile: val.profile || "strict_media",
+          sampleText: val.sample || "",
+          note: "Feishu card allowlist",
+          addedBy: operatorUnion || operatorOpen,
+          ttlDays: 30,
+          suppressedSet: runtimeState?.suppressedMedia || null,
+        });
+        if (!added) {
+          await releaseClaimedEvent(env, runtimeState, cardEventKey);
+          cardCommitted = true;
+          return Response.json({ toast: { type: "error", content: "该内容命中硬性安全抑制，禁止加入白名单" } });
+        }
+        finalizeClaimedEvent(runtimeState, cardEventKey);
+        cardCommitted = true;
+        const updatedCard = buildInfoCard({
+          title: "✅ 已加白放行 (30天)",
+          template: "green",
+          markdown: `**原因/来源**：${redactSensitiveText(val.summary || "-")}\n**摘要**：${redactSensitiveText(val.sample || "-")}\n**Hash**：\`${String(val.promptHash).slice(0, 16)}\`\n*操作人已确认放行，后续同类提交将直接通过。*`,
+          buttons: [
+            {
+              tag: "button",
+              type: "primary",
+              text: { tag: "plain_text", content: "打开审核面板" },
+              behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
+            },
+          ],
+        });
+        return Response.json({
+          toast: { type: "success", content: "已加白 30 天，同类内容将直接放行" },
+          card: updatedCard,
+        });
       }
-      await setGatewaySetting(env, runtimeState, check.key, check.value);
-      const updatedCard = buildInfoCard({
-        title: `🎚️ 已更新 ${check.label}`,
-        template: "green",
-        markdown: `**配置项**：\`${check.key}\`\n**新值**：\`${check.value}\`${val.reason ? `\n**说明**：${val.reason}` : ""}\n*已写入 D1 并即时生效（免重新部署）。*`,
-        buttons: [
-          {
-            tag: "button",
-            type: "primary",
-            text: { tag: "plain_text", content: "打开审核面板" },
-            behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
-          },
-        ],
-      });
-      return Response.json({
-        toast: { type: "success", content: `已更新 ${check.label} → ${check.value}` },
-        card: updatedCard,
-      });
-    }
 
-    if ((action === "ban_pixel_user" || action === "ban_user") && (val.pixelUser || val.userId || val.entityValue)) {
-      const targetVal = String(val.pixelUser || val.userId || val.entityValue).trim();
-      const targetType = String(val.entityType || (/^u\d+/i.test(targetVal) ? "pixel_user" : "user_id")).trim();
-      const ttlDays = Math.max(1, Math.min(3650, Number(val.ttlDays || 7)));
-      const entry = await upsertBlockedEntity(env, runtimeState, {
-        entityType: targetType,
-        entityValue: targetVal,
-        reason: val.reason || "Feishu review card ban",
-        addedBy: operatorUnion || operatorOpen,
-        ttlDays,
-      });
-      if (!entry) {
-        return Response.json({ toast: { type: "error", content: `无效或受保护的用户目标: ${targetVal}` } });
+      if (action === "set_chat_moderation") {
+        const nextVal = val.value === "paused" ? "paused" : "active";
+        await setGatewaySetting(env, runtimeState, "chat_moderation", nextVal);
+        finalizeClaimedEvent(runtimeState, cardEventKey);
+        cardCommitted = true;
+        const updatedCard = await buildStatsCard(env, runtimeState, memoryLogs, request.url);
+        return Response.json({
+          toast: {
+            type: "success",
+            content: nextVal === "paused" ? "已暂停对话审核（视频/生图仍开启）" : "已恢复对话审核",
+          },
+          card: updatedCard,
+        });
       }
-      const updatedCard = buildInfoCard({
-        title: `🚫 已封禁用户 ${entry.entity_value}`,
-        template: "red",
-        markdown: `**用户**：\`${entry.entity_value}\` (\`${entry.entity_type}\`)\n**有效期**：\`${ttlDays} 天\`（至 ${fmtChinaTime(entry.expires_at)}）\n**原因**：${entry.reason || "-"}\n*网关将在前置阶段直接返回 HTTP 403，不再消耗上游额度。*`,
-        buttons: [
-          {
-            tag: "button",
-            type: "default",
-            text: { tag: "plain_text", content: `解封 ${entry.entity_value}` },
-            behaviors: [
-              {
-                type: "callback",
-                value: { action: "unban_pixel_user", pixelUser: entry.entity_value, entityType: entry.entity_type },
-              },
-            ],
-          },
-          {
-            tag: "button",
-            type: "primary",
-            text: { tag: "plain_text", content: "打开审核面板" },
-            behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
-          },
-        ],
-      });
-      return Response.json({
-        toast: { type: "success", content: `已封禁 ${entry.entity_value} (${ttlDays}天)` },
-        card: updatedCard,
-      });
-    }
 
-    if ((action === "unban_pixel_user" || action === "unban_user") && (val.pixelUser || val.userId || val.entityValue)) {
-      const targetVal = String(val.pixelUser || val.userId || val.entityValue).trim();
-      const targetType = String(val.entityType || (/^u\d+/i.test(targetVal) ? "pixel_user" : "user_id")).trim();
-      const ok = await removeBlockedEntity(env, runtimeState, { entityType: targetType, entityValue: targetVal });
-      if (!ok) {
-        return Response.json({ toast: { type: "error", content: `无效的用户目标: ${targetVal}` } });
-      }
-      const updatedCard = buildInfoCard({
-        title: `✅ 已解封用户 ${targetVal.toLowerCase()}`,
-        template: "green",
-        markdown: `已解除 \`${targetVal.toLowerCase()}\` 的网关层封禁，后续提交恢复正常审核。`,
-        buttons: [
-          {
-            tag: "button",
-            type: "primary",
-            text: { tag: "plain_text", content: "打开审核面板" },
-            behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
+      if (action === "set_chat_log_allowed") {
+        const nextVal = val.value === "true" ? "true" : "false";
+        await setGatewaySetting(env, runtimeState, "chat_log_allowed", nextVal);
+        finalizeClaimedEvent(runtimeState, cardEventKey);
+        cardCommitted = true;
+        const updatedCard = await buildStatsCard(env, runtimeState, memoryLogs, request.url);
+        return Response.json({
+          toast: {
+            type: "success",
+            content: nextVal === "true" ? "已开启 200 对话全量日志写入 D1" : "已切回仅记录拦截/异常日志",
           },
-        ],
-      });
-      return Response.json({
-        toast: { type: "success", content: `已解封 ${targetVal.toLowerCase()}` },
-        card: updatedCard,
-      });
+          card: updatedCard,
+        });
+      }
+
+      if (action === "adjust_threshold" && val.key) {
+        const check = validateDynamicSettingUpdate(val.key, val.value);
+        if (!check.ok) {
+          await releaseClaimedEvent(env, runtimeState, cardEventKey);
+          cardCommitted = true;
+          return Response.json({ toast: { type: "error", content: check.error } });
+        }
+        await setGatewaySetting(env, runtimeState, check.key, check.value);
+        finalizeClaimedEvent(runtimeState, cardEventKey);
+        cardCommitted = true;
+        const updatedCard = buildInfoCard({
+          title: `🎚️ 已更新 ${check.label}`,
+          template: "green",
+          markdown: `**配置项**：\`${check.key}\`\n**新值**：\`${check.value}\`${val.reason ? `\n**说明**：${redactSensitiveText(val.reason)}` : ""}\n*已写入 D1 并即时生效（免重新部署）。*`,
+          buttons: [
+            {
+              tag: "button",
+              type: "primary",
+              text: { tag: "plain_text", content: "打开审核面板" },
+              behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
+            },
+          ],
+        });
+        return Response.json({
+          toast: { type: "success", content: `已更新 ${check.label} → ${check.value}` },
+          card: updatedCard,
+        });
+      }
+
+      if ((action === "ban_pixel_user" || action === "ban_user") && (val.pixelUser || val.userId || val.entityValue)) {
+        const targetVal = String(val.pixelUser || val.userId || val.entityValue).trim();
+        const targetType = String(val.entityType || (/^u\d+/i.test(targetVal) ? "pixel_user" : "user_id")).trim();
+        const ttlDays = Math.max(1, Math.min(3650, Number(val.ttlDays || 7)));
+        const entry = await upsertBlockedEntity(env, runtimeState, {
+          entityType: targetType,
+          entityValue: targetVal,
+          reason: val.reason || "Feishu review card ban",
+          addedBy: operatorUnion || operatorOpen,
+          ttlDays,
+        });
+        if (!entry) {
+          await releaseClaimedEvent(env, runtimeState, cardEventKey);
+          cardCommitted = true;
+          return Response.json({ toast: { type: "error", content: `无效或受保护的用户目标: ${targetVal}` } });
+        }
+        finalizeClaimedEvent(runtimeState, cardEventKey);
+        cardCommitted = true;
+        const updatedCard = buildInfoCard({
+          title: `🚫 已封禁用户 ${entry.entity_value}`,
+          template: "red",
+          markdown: `**用户**：\`${entry.entity_value}\` (\`${entry.entity_type}\`)\n**有效期**：\`${ttlDays} 天\`（至 ${fmtChinaTime(entry.expires_at)}）\n**原因**：${entry.reason || "-"}\n*网关将在前置阶段直接返回 HTTP 403，不再消耗上游额度。*`,
+          buttons: [
+            {
+              tag: "button",
+              type: "default",
+              text: { tag: "plain_text", content: `解封 ${entry.entity_value}` },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "unban_pixel_user", pixelUser: entry.entity_value, entityType: entry.entity_type },
+                },
+              ],
+            },
+            {
+              tag: "button",
+              type: "primary",
+              text: { tag: "plain_text", content: "打开审核面板" },
+              behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
+            },
+          ],
+        });
+        return Response.json({
+          toast: { type: "success", content: `已封禁 ${entry.entity_value} (${ttlDays}天)` },
+          card: updatedCard,
+        });
+      }
+
+      if ((action === "unban_pixel_user" || action === "unban_user") && (val.pixelUser || val.userId || val.entityValue)) {
+        const targetVal = String(val.pixelUser || val.userId || val.entityValue).trim();
+        const targetType = String(val.entityType || (/^u\d+/i.test(targetVal) ? "pixel_user" : "user_id")).trim();
+        const ok = await removeBlockedEntity(env, runtimeState, { entityType: targetType, entityValue: targetVal });
+        if (!ok) {
+          await releaseClaimedEvent(env, runtimeState, cardEventKey);
+          cardCommitted = true;
+          return Response.json({ toast: { type: "error", content: `无效的用户目标: ${targetVal}` } });
+        }
+        finalizeClaimedEvent(runtimeState, cardEventKey);
+        cardCommitted = true;
+        const updatedCard = buildInfoCard({
+          title: `✅ 已解封用户 ${targetVal.toLowerCase()}`,
+          template: "green",
+          markdown: `已解除 \`${targetVal.toLowerCase()}\` 的网关层封禁，后续提交恢复正常审核。`,
+          buttons: [
+            {
+              tag: "button",
+              type: "primary",
+              text: { tag: "plain_text", content: "打开审核面板" },
+              behaviors: [{ type: "open_url", default_url: getPanelEntryUrl(env, request.url) }],
+            },
+          ],
+        });
+        return Response.json({
+          toast: { type: "success", content: `已解封 ${targetVal.toLowerCase()}` },
+          card: updatedCard,
+        });
+      }
+    } finally {
+      if (cardClaimed && !cardCommitted) {
+        await releaseClaimedEvent(env, runtimeState, cardEventKey);
+      }
     }
 
     if (action === "dismiss_review") {
@@ -1879,8 +2107,17 @@ export async function handleFeishuWebhook(request, env, ctx, runtimeState, memor
       return Response.json({ ok: true, ignored: "unauthorized_sender" });
     }
 
-    const claimed = await claimEventOnce(env, runtimeState, eventId);
-    if (!claimed) return Response.json({ ok: true, dedup: true });
+    if (!eventId) {
+      return Response.json({ error: { message: "Missing Feishu event_id" } }, { status: 400 });
+    }
+    const msgEventKey = `msg:${eventId}`;
+    const msgClaim = await claimProcessedEvent(env, runtimeState, msgEventKey);
+    if (msgClaim.dbError) {
+      return Response.json({ error: { message: "Replay protection store unavailable" } }, { status: 503 });
+    }
+    if (!msgClaim.claimed) {
+      return Response.json({ ok: true, dedup: true });
+    }
 
     const msg = body?.event?.message || {};
     let parsedText = "";
@@ -1892,16 +2129,27 @@ export async function handleFeishuWebhook(request, env, ctx, runtimeState, memor
     }
     parsedText = parsedText.replace(/@_user_\d+\s*/g, "").trim();
 
-    const task = processBotCommand(env, runtimeState, memoryLogs, request.url, {
-      replyToMessageId: String(msg.message_id || ""),
-      text: parsedText,
-    }).catch((err) => {
-      console.error("feishu_bot_cmd_err", String(err?.message || err));
-    });
-    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
-    else await task;
+    const chatId = String(msg.chat_id || "").trim();
+    const chatType = String(msg.chat_type || "").trim().toLowerCase();
+    const isUnapprovedGroup =
+      chatType === "group" && (!chatId || cfg.allowedChatIds.length === 0 || !cfg.allowedChatIds.includes(chatId));
+    const privateTargetId = senderIds.open_id || senderIds.union_id || "";
+    const privateTargetType = senderIds.open_id ? "open_id" : "union_id";
 
-    return Response.json({ ok: true });
+    try {
+      await processBotCommand(env, runtimeState, memoryLogs, request.url, {
+        replyToMessageId: isUnapprovedGroup ? "" : String(msg.message_id || ""),
+        receiveId: isUnapprovedGroup ? privateTargetId : undefined,
+        receiveIdType: isUnapprovedGroup ? privateTargetType : undefined,
+        text: parsedText,
+      });
+      finalizeClaimedEvent(runtimeState, msgEventKey);
+      return Response.json({ ok: true });
+    } catch {
+      await releaseClaimedEvent(env, runtimeState, msgEventKey);
+      console.error("feishu_bot_cmd_err");
+      return Response.json({ error: { message: "Failed to process bot command" } }, { status: 500 });
+    }
   }
 
   return Response.json({ ok: true, ignored: eventType || "unknown" });
