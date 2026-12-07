@@ -1391,7 +1391,11 @@ function extractChatTailFromBody(body, texts, rawImageRefs, rawDocRefs = [], met
           pickedTools.unshift(`[Tool Output${msg.name ? `: ${msg.name}` : ""}]\n${tJoined}\n[/Tool Output]`);
           toolCount += 1;
         }
-        collectToolMedia(msg.content, pickedImgs, pickedDocs);
+        const stepImgs = [];
+        const stepDocs = [];
+        collectToolMedia(msg.content, stepImgs, stepDocs);
+        if (stepImgs.length) pickedImgs.unshift(...stepImgs);
+        if (stepDocs.length) pickedDocs.unshift(...stepDocs);
         continue;
       }
       if (role === "assistant" && sawAssistantOrToolBeforeUser && Array.isArray(msg.tool_calls)) {
@@ -1484,7 +1488,11 @@ function extractChatTailFromBody(body, texts, rawImageRefs, rawDocRefs = [], met
           pickedTools.unshift(`[Tool Output]\n${tJoined}\n[/Tool Output]`);
           toolCount += 1;
         }
-        collectToolMedia(rawOut, pickedImgs, pickedDocs);
+        const stepImgs = [];
+        const stepDocs = [];
+        collectToolMedia(rawOut, stepImgs, stepDocs);
+        if (stepImgs.length) pickedImgs.unshift(...stepImgs);
+        if (stepDocs.length) pickedDocs.unshift(...stepDocs);
         continue;
       }
       if (itype === "function_call") {
@@ -1874,11 +1882,49 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
   }
   const maxChars = isChatRoute ? (cfg.chatMaxAuditChars || 2400) : 16000;
   const text = buildSampledAuditText(joinedRaw, maxChars);
-  const allUniqueRefs = Array.from(new Set(rawImageRefs));
-  const remainingImgSlots = Math.max(0, 4 - inlineImages.length);
-  const uniqueRefs = allUniqueRefs.slice(0, remainingImgSlots);
-  const remainingDocSlots = Math.max(0, 3 - inlineDocs.length - multipartTextDocCount);
-  const hasDocPayloads = metaState.hasDocFiles || inlineDocs.length > 0 || rawDocRefs.length > 0;
+  const dedupLatestStrings = (arr) => {
+    const seen = new Set();
+    const rev = [];
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const v = arr[i];
+      if (!v || seen.has(v)) continue;
+      seen.add(v);
+      rev.push(v);
+    }
+    return rev.reverse();
+  };
+  const dedupLatestDocs = (arr) => {
+    const seen = new Set();
+    const rev = [];
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const d = arr[i];
+      if (!d || typeof d !== "object") continue;
+      const k = `${d.filename || ""}|${d.mimeType || ""}|${d.url || ""}|${d.fileIdOnly || ""}|${String(d.data || "").slice(0, 96)}|${String(d.text || "").slice(0, 96)}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      rev.push(d);
+    }
+    return rev.reverse();
+  };
+  const allUniqueRefs = isChatRoute ? dedupLatestStrings(rawImageRefs) : Array.from(new Set(rawImageRefs));
+  const allUniqueDocRefs = isChatRoute ? dedupLatestDocs(rawDocRefs) : rawDocRefs;
+  const sampledInlineImages = isChatRoute ? inlineImages.slice(-4) : inlineImages.slice(0, 4);
+  const sampledInlineDocs = isChatRoute ? inlineDocs.slice(-3) : inlineDocs.slice(0, 3);
+  const remainingImgSlots = Math.max(0, 4 - sampledInlineImages.length);
+  const uniqueRefs =
+    remainingImgSlots > 0
+      ? isChatRoute
+        ? allUniqueRefs.slice(-remainingImgSlots)
+        : allUniqueRefs.slice(0, remainingImgSlots)
+      : [];
+  const remainingDocSlots = Math.max(0, 3 - sampledInlineDocs.length - multipartTextDocCount);
+  const sampledRawDocRefs =
+    remainingDocSlots > 0
+      ? isChatRoute
+        ? allUniqueDocRefs.slice(-remainingDocSlots)
+        : allUniqueDocRefs.slice(0, remainingDocSlots)
+      : [];
+  const hasDocPayloads = metaState.hasDocFiles || inlineDocs.length > 0 || allUniqueDocRefs.length > 0;
   const isCleanToolLoopCandidate =
     isChatRoute &&
     cfg.skipBenignToolLoops &&
@@ -1907,9 +1953,13 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
       : "";
 
   const sanitizeReqField = (f) => String(f || "").replace(/^(?:risk_watch|uid|ban|task|policy):/i, "field_");
-  const attachmentOverflow =
+  const rawAttachmentOverflow =
     inlineImages.length + allUniqueRefs.length > 4 ||
-    inlineDocs.length + multipartTextDocCount + rawDocRefs.length > 3;
+    inlineDocs.length + multipartTextDocCount + allUniqueDocRefs.length > 3;
+  const attachmentOverflow = !isChatRoute && rawAttachmentOverflow;
+  if (isChatRoute && rawAttachmentOverflow) {
+    fields.push("chat_attachments_sampled");
+  }
 
   return {
     model,
@@ -1921,9 +1971,9 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     precedingUserText: metaState.precedingUserText || "",
     isCleanToolLoopCandidate: isCleanToolLoopCandidate && !attachmentOverflow,
     uniqueRefs,
-    rawDocRefs: rawDocRefs.slice(0, remainingDocSlots),
-    inlineImages: inlineImages.slice(0, 4),
-    inlineDocs: inlineDocs.slice(0, 3),
+    rawDocRefs: sampledRawDocRefs,
+    inlineImages: sampledInlineImages,
+    inlineDocs: sampledInlineDocs,
     imageMeta,
     fields: Array.from(new Set(fields.map(sanitizeReqField))).slice(0, 20),
     trivialSkip: attachmentOverflow ? "" : trivialSkip,

@@ -4733,6 +4733,75 @@ test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, se
     await Promise.all(waitTasks.splice(0));
     const countAfterTenantB = (await db.prepare("SELECT COUNT(*) AS c FROM audit_logs").first()).c;
     assert.equal(countAfterTenantB, countBeforeTenantB, "Different caller key must not inherit RiskWatch via client-supplied user");
+
+    // 11) Multi-screenshot / multi-tool Codex Desktop (/v1/responses) samples latest 4 images without 400 too_many_attachments,
+    //     while single-submission media endpoints (/v1/videos) still reject >4 reference images.
+    const makeDistinctPngUri = (seedByte) => {
+      const b = Buffer.from(TINY_PNG_BYTES);
+      // Append harmless trailing comment byte after IEND so each data URI & SHA-256 is distinct while PNG header stays valid
+      const ext = Buffer.concat([b, Buffer.from([seedByte & 0xff])]);
+      return { uri: `data:image/png;base64,${ext.toString("base64")}`, b64: ext.toString("base64") };
+    };
+    const imgs6 = [1, 2, 3, 4, 5, 6].map(makeDistinctPngUri);
+    const multiShotChatRes = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-codex-multishot-333" },
+        body: JSON.stringify({
+          model: "gpt-6.2-astra",
+          input: [
+            {
+              role: "user",
+              content: [
+                { type: "input_text", text: "Fix layout alignment across these screenshots" },
+                { type: "input_image", image_url: imgs6[0].uri },
+                { type: "input_image", image_url: imgs6[1].uri },
+              ],
+            },
+            { type: "function_call", call_id: "c_v1", name: "view_image", arguments: "{}" },
+            {
+              type: "function_call_output",
+              call_id: "c_v1",
+              output: [
+                { type: "input_text", text: "Captured mobile viewport step 1 and 2" },
+                { type: "input_image", image_url: imgs6[2].uri },
+                { type: "input_image", image_url: imgs6[3].uri },
+              ],
+            },
+            { type: "function_call", call_id: "c_v2", name: "view_image", arguments: "{}" },
+            {
+              type: "function_call_output",
+              call_id: "c_v2",
+              output: [
+                { type: "input_text", text: "Captured mobile viewport step 3 and 4" },
+                { type: "input_image", image_url: imgs6[4].uri },
+                { type: "input_image", image_url: imgs6[5].uri },
+              ],
+            },
+          ],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(multiShotChatRes.status, 200, "Codex Desktop >4 images on /v1/responses must not fail with 400 too_many_attachments");
+
+    const mediaOverflowRes = await h1(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-media-overflow-444" },
+        body: JSON.stringify({
+          model: "muse-video",
+          prompt: "Animate all 5 frames",
+          images: imgs6.slice(0, 5).map((x) => x.uri),
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(mediaOverflowRes.status, 400, "Media endpoint /v1/videos must still reject >4 images with too_many_attachments");
+    const mediaOverflowBody = await mediaOverflowRes.json();
+    assert.equal(mediaOverflowBody?.error?.category, "too_many_attachments");
   } finally {
     db.close();
     await Promise.all([closeServer(nodeProxy), closeServer(upMock.server), closeServer(gemMock.server), closeServer(oaiModMock.server)]);
