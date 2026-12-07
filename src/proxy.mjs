@@ -483,13 +483,27 @@ function parseUpstreamPayloadInfo(rawText, httpStatus) {
     Boolean(data?.failure_reason);
   const rawPrimaryMsg = msgCandidates[0] || "";
   const summary = redactSensitiveText(rawPrimaryMsg).slice(0, 260);
+  const statusCodeNum = Number(httpStatus);
+  const nonSafetyHttpStatus =
+    statusCodeNum >= 500 ||
+    statusCodeNum === 401 ||
+    statusCodeNum === 402 ||
+    statusCodeNum === 404 ||
+    statusCodeNum === 405 ||
+    statusCodeNum === 408 ||
+    statusCodeNum === 409 ||
+    statusCodeNum === 413 ||
+    statusCodeNum === 429;
   const safetyMsgHit =
     failed &&
+    !nonSafetyHttpStatus &&
     !hasValidationParam &&
     !errCodes.includes("invalid_request_error") &&
     PLAIN_UPSTREAM_SAFETY_RE.test(rawPrimaryMsg);
-  const plainTextSafetyHit = Boolean(failed && !parsedJson && PLAIN_UPSTREAM_SAFETY_RE.test(trimmed));
-  const safetyRefusal = Boolean(failed && (explicitSafetySignal || safetyMsgHit || plainTextSafetyHit));
+  const plainTextSafetyHit = Boolean(failed && !nonSafetyHttpStatus && !parsedJson && PLAIN_UPSTREAM_SAFETY_RE.test(trimmed));
+  const safetyRefusal = Boolean(
+    failed && !nonSafetyHttpStatus && (explicitSafetySignal || safetyMsgHit || plainTextSafetyHit),
+  );
   let errorMsg = "";
   if (failed) {
     if (safetyRefusal) {

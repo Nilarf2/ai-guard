@@ -4377,6 +4377,23 @@ test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, se
 
   let upMode = "gzip_json";
   const upMock = await startMockServer((req, _raw, res) => {
+    if (upMode === "relay_503") {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            code: "content_filter",
+            message: "Upstream relay channel temporarily unavailable (safety_system 503)",
+          },
+        }),
+      );
+      return;
+    }
+    if (upMode === "relay_502_plain") {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+      res.end("Bad gateway: blocked by safety proxy timeout");
+      return;
+    }
     if (upMode === "gzip_json") {
       const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ id: "resp_gz", object: "response", output_text: "compressed payload ok ".repeat(12) })));
       res.writeHead(200, {
@@ -4866,6 +4883,56 @@ test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, se
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // 13) HTTP 5xx (502/503) / infra errors from upstream relay MUST NEVER trigger upstream_safety_refusal or tombstone safe prompts
+    const safeRelayPrompt = "Unique benign upstream relay prompt that hits 503 outage and retries on gpt-6.1-sol";
+    const supCountBefore503 = (await db.prepare("SELECT COUNT(*) AS c FROM suppressed_media").first()).c;
+    upMode = "relay_503";
+    modMode = "safe";
+    const res503 = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-relay-503-test" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: safeRelayPrompt }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(res503.status, 503);
+    await Promise.all(waitTasks.splice(0));
+
+    upMode = "relay_502_plain";
+    const res502 = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-relay-503-test" },
+        body: JSON.stringify({ model: "gpt-6.2-sol", input: safeRelayPrompt }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(res502.status, 502);
+    await Promise.all(waitTasks.splice(0));
+
+    const supCountAfter503 = (await db.prepare("SELECT COUNT(*) AS c FROM suppressed_media").first()).c;
+    assert.equal(supCountAfter503, supCountBefore503, "502/503 upstream failures must never write suppressed_media tombstones");
+    const logs503 = await (await h1(new Request("https://guard.local/_guard/logs?limit=5", { headers: adm }), env, ctx)).json();
+    assert.equal(logs503.items[0].decision, "upstream_failed");
+    assert.equal(logs503.items[1].decision, "upstream_failed");
+
+    // Subsequent retry of the identical prompt after switching models must NOT be blocked by suppression_tombstone
+    upMode = "queued";
+    const retryAfter503 = await h1(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-relay-503-test" },
+        body: JSON.stringify({ model: "gpt-6.1-sol", input: safeRelayPrompt }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(retryAfter503.status, 200);
+    await Promise.all(waitTasks.splice(0));
   } finally {
     db.close();
     await Promise.all([closeServer(nodeProxy), closeServer(upMock.server), closeServer(gemMock.server), closeServer(oaiModMock.server)]);
