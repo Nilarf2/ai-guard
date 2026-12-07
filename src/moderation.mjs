@@ -2059,7 +2059,12 @@ async function fetchJsonWithTimeout(url, options, timeoutMs) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { ...options, signal: ac.signal, redirect: "error" });
+    // Use redirect: "manual" instead of "error" so Cloudflare Workers workerd
+    // works without requiring the fetch_redirect_error compatibility flag.
+    const res = await fetch(url, { ...options, signal: ac.signal, redirect: "manual" });
+    if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect") {
+      throw new Error(`Moderation provider HTTP redirect rejected (${res.status || "opaqueredirect"})`);
+    }
     const rawText = await res.text().catch(() => "");
     let data = null;
     try {

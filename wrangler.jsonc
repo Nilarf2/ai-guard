@@ -4,7 +4,8 @@
   "main": "src/index.mjs",
   "compatibility_date": "2026-12-04",
   "compatibility_flags": [
-    "nodejs_compat"
+    "nodejs_compat",
+    "fetch_redirect_error"
   ],
   // Replace `routes`, `database_id`, `ALLOWED_RELAY_IPS`, and `FEISHU_PANEL_ORIGIN` with your own values before `wrangler deploy`
   // (or set `"workers_dev": true` and remove `routes` if deploying to a `*.workers.dev` subdomain).

@@ -4802,6 +4802,70 @@ test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, se
     assert.equal(mediaOverflowRes.status, 400, "Media endpoint /v1/videos must still reject >4 images with too_many_attachments");
     const mediaOverflowBody = await mediaOverflowRes.json();
     assert.equal(mediaOverflowBody?.error?.category, "too_many_attachments");
+
+    // 12) Cloudflare Workers workerd compatibility: never pass redirect: "error" to fetch(),
+    //     and explicitly reject 3xx redirects from moderation providers and Feishu endpoints.
+    const origFetch = globalThis.fetch;
+    let simulateProvider302 = false;
+    globalThis.fetch = async (input, init) => {
+      if (init && init.redirect === "error") {
+        throw new TypeError('Invalid redirect value. Use "follow" or "manual". To use "error", enable the fetch_redirect_error compatibility flag.');
+      }
+      const reqUrl = typeof input === "string" ? input : input?.url || String(input);
+      if (simulateProvider302 && (reqUrl.startsWith(gemMock.url) || reqUrl.startsWith(oaiModMock.url))) {
+        return new Response("", { status: 302, headers: { Location: "https://evil.example.com/steal" } });
+      }
+      if (reqUrl.startsWith("https://feishu-mock.example.com/")) {
+        return new Response("", { status: 302, headers: { Location: "https://evil.example.com/feishu" } });
+      }
+      return origFetch(input, init);
+    };
+    try {
+      const workerdSafeRes = await h1(
+        new Request("https://guard.local/v1/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer sk-workerd-compat-555" },
+          body: JSON.stringify({ model: "gpt-6.2-sol", input: "Verify workerd fetch redirect option compatibility" }),
+        }),
+        env,
+        ctx,
+      );
+      assert.equal(workerdSafeRes.status, 200);
+
+      // With FAIL_MODE=closed and CHAT_FAIL_MODE=closed, a 302 redirect from moderation providers must be rejected (not followed) and fail closed
+      simulateProvider302 = true;
+      const failClosedEnv = { ...env, FAIL_MODE: "closed", CHAT_FAIL_MODE: "closed" };
+      const redirModRes = await h1(
+        new Request("https://guard.local/v1/responses", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer sk-workerd-redir-666" },
+          body: JSON.stringify({ model: "gpt-6.2-sol", input: "Unique prompt testing provider 302 redirect rejection" }),
+        }),
+        failClosedEnv,
+        ctx,
+      );
+      assert.equal(redirModRes.status, 400, "302 redirect from moderation provider must be rejected and fail closed when FAIL_MODE=closed");
+      const redirModBody = await redirModRes.json();
+      assert.equal(redirModBody?.error?.category, "moderation_error");
+      await Promise.all(waitTasks.splice(0));
+
+      // Feishu OAuth / card calls must also never use redirect: "error" and must reject 302 redirects cleanly
+      const { sendFeishuCard } = await import("../src/feishu.mjs");
+      const feishuCardRes = await sendFeishuCard(
+        {
+          ...env,
+          FEISHU_APP_ID: "cli_workerd_1",
+          FEISHU_APP_SECRET: "sec_workerd_1",
+          FEISHU_ALERT_RECEIVE_ID: "oc_test_1",
+          FEISHU_API_BASE: "https://feishu-mock.example.com",
+        },
+        null,
+        { receiveId: "oc_test_1", receiveIdType: "chat_id", card: { header: {}, elements: [] } },
+      );
+      assert.equal(feishuCardRes.ok, false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     db.close();
     await Promise.all([closeServer(nodeProxy), closeServer(upMock.server), closeServer(gemMock.server), closeServer(oaiModMock.server)]);

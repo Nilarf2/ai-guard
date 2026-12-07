@@ -799,7 +799,23 @@ async function releaseClaimedEvent(env, runtimeState, eventKey) {
   }
 }
 
-export async function getFeishuTenantToken(env, runtimeState) {
+export async function fetchFeishuNoRedirect(url, init = {}, timeoutMs = 4000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    // Use redirect: "manual" for Cloudflare Workers workerd compatibility
+    // (redirect: "error" throws TypeError unless fetch_redirect_error is enabled).
+    const res = await fetch(url, { ...init, signal: init.signal || ac.signal, redirect: "manual" });
+    if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect") {
+      throw new Error(`Feishu endpoint redirect rejected (${res.status || "opaqueredirect"})`);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getFeishuTenantToken(env, runtimeState) {
   const cfg = parseFeishuConfig(env);
   if (!cfg.appId || !cfg.appSecret) return "";
   if (!isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return "";
@@ -807,16 +823,16 @@ export async function getFeishuTenantToken(env, runtimeState) {
   const cached = (runtimeState?.tokenCache || TOKEN_CACHE).get(cacheKey);
   if (cached && cached.exp > Date.now() + 300_000) return cached.token;
 
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 4000);
   try {
-    const res = await fetch(`${cfg.feishuApiBase}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ app_id: cfg.appId, app_secret: cfg.appSecret }),
-      signal: ac.signal,
-      redirect: "error",
-    });
+    const res = await fetchFeishuNoRedirect(
+      `${cfg.feishuApiBase}/open-apis/auth/v3/tenant_access_token/internal`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app_id: cfg.appId, app_secret: cfg.appSecret }),
+      },
+      4000,
+    );
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.tenant_access_token) return "";
     const ttlMs = Math.max(60, Number(data.expire || 7200)) * 1000;
@@ -827,8 +843,6 @@ export async function getFeishuTenantToken(env, runtimeState) {
     return data.tenant_access_token;
   } catch {
     return "";
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -853,25 +867,24 @@ async function uploadPreviewImageForCard(env, runtimeState, verdict, tenantToken
     return "";
   }
 
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 2500);
   try {
     const fd = new FormData();
     fd.append("image_type", "message");
     fd.append("image", new Blob([imgBytes], { type: mimeType }), "preview.jpg");
-    const res = await fetch(`${cfg.feishuApiBase}/open-apis/im/v1/images`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${tenantToken}` },
-      body: fd,
-      signal: ac.signal,
-      redirect: "error",
-    });
+    const res = await fetchFeishuNoRedirect(
+      `${cfg.feishuApiBase}/open-apis/im/v1/images`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tenantToken}` },
+        body: fd,
+      },
+      2500,
+    );
+    if (!res.ok) return "";
     const data = await res.json().catch(() => null);
     return data?.data?.image_key || "";
   } catch {
     return "";
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -894,25 +907,23 @@ export async function sendFeishuCard(env, runtimeState, { receiveId, receiveIdTy
     : { receive_id: targetId, msg_type: "interactive", content: JSON.stringify(card) };
 
   if (!isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return { ok: false, error: "insecure_feishu_api_base" };
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 4000);
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json; charset=utf-8",
+    const res = await fetchFeishuNoRedirect(
+      url,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json; charset=utf-8",
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-      signal: ac.signal,
-      redirect: "error",
-    });
+      4000,
+    );
     const data = await res.json().catch(() => null);
     return { ok: res.ok && data?.code === 0, status: res.status, data };
   } catch (err) {
     return { ok: false, error: String(err?.message || err) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1137,29 +1148,45 @@ export async function handleFeishuOAuthCallback(request, env) {
 
   const callbackOrigin = cfg.panelOrigin || url.origin;
   const redirectUri = `${callbackOrigin}/_guard/feishu/callback`;
-  const tokenRes = await fetch(`${cfg.feishuApiBase}/open-apis/authen/v2/oauth/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      grant_type: "authorization_code",
-      client_id: cfg.appId,
-      client_secret: cfg.appSecret,
-      code,
-      redirect_uri: redirectUri,
-    }),
-    redirect: "error",
-  });
+  let tokenRes;
+  try {
+    tokenRes = await fetchFeishuNoRedirect(
+      `${cfg.feishuApiBase}/open-apis/authen/v2/oauth/token`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant_type: "authorization_code",
+          client_id: cfg.appId,
+          client_secret: cfg.appSecret,
+          code,
+          redirect_uri: redirectUri,
+        }),
+      },
+      5000,
+    );
+  } catch {
+    return new Response("Feishu OAuth token exchange failed", { status: 502 });
+  }
   const tokenData = await tokenRes.json().catch(() => null);
   const userAccessToken = tokenData?.access_token || tokenData?.data?.access_token || "";
   if (!tokenRes.ok || !userAccessToken) {
     return new Response("Feishu OAuth token exchange failed", { status: 502 });
   }
 
-  const userRes = await fetch(`${cfg.feishuApiBase}/open-apis/authen/v1/user_info`, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${userAccessToken}` },
-    redirect: "error",
-  });
+  let userRes;
+  try {
+    userRes = await fetchFeishuNoRedirect(
+      `${cfg.feishuApiBase}/open-apis/authen/v1/user_info`,
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${userAccessToken}` },
+      },
+      5000,
+    );
+  } catch {
+    return new Response("Feishu user_info lookup failed", { status: 502 });
+  }
   const userJson = await userRes.json().catch(() => null);
   if (!userRes.ok || (userJson?.code !== undefined && userJson.code !== 0)) {
     return new Response("Feishu user_info lookup failed", { status: 502 });
@@ -1262,25 +1289,24 @@ async function uploadImageBytesToFeishu(env, runtimeState, imgBytes, mimeType, t
   if (!imgBytes || imgBytes.byteLength === 0 || !tenantToken || !isAllowedFeishuEndpointUrl(cfg.feishuApiBase)) return "";
   const sha = await sha256FullHexBytes(imgBytes).catch(() => "");
   if (!sha || (await isMediaShaSuppressed(env, runtimeState?.suppressedMedia || null, sha))) return "";
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 2500);
   try {
     const fd = new FormData();
     fd.append("image_type", "message");
     fd.append("image", new Blob([imgBytes], { type: mimeType || "image/jpeg" }), "preview.jpg");
-    const res = await fetch(`${cfg.feishuApiBase}/open-apis/im/v1/images`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${tenantToken}` },
-      body: fd,
-      signal: ac.signal,
-      redirect: "error",
-    });
+    const res = await fetchFeishuNoRedirect(
+      `${cfg.feishuApiBase}/open-apis/im/v1/images`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tenantToken}` },
+        body: fd,
+      },
+      2500,
+    );
+    if (!res.ok) return "";
     const data = await res.json().catch(() => null);
     return data?.data?.image_key || "";
   } catch {
     return "";
-  } finally {
-    clearTimeout(timer);
   }
 }
 
