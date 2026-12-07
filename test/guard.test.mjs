@@ -5198,3 +5198,325 @@ test("Downstream-pass / upstream-reject learning: 503 protection prompt recovery
     await Promise.all([closeServer(upMock.server), closeServer(gemMock.server)]);
   }
 });
+
+test("Muse continuous learning & rule matching: learned rules settings, cache invalidation, async task diag_json, instr() tombstone, and score_floor", async () => {
+  const { createSqliteD1 } = await import("../src/sqlite-d1.mjs");
+  const { createGuardHandler } = await import("../src/proxy.mjs");
+  const baseDb = createSqliteD1(":memory:");
+  const executedSqls = [];
+  const db = {
+    prepare(sql) {
+      executedSqls.push(String(sql || ""));
+      return baseDb.prepare(sql);
+    },
+    batch(stmts) {
+      return baseDb.batch(stmts);
+    },
+    exec(sql) {
+      return baseDb.exec(sql);
+    },
+    close() {
+      return baseDb.close();
+    },
+  };
+
+  let upMode = "queued_ok";
+  let gemHits = 0;
+  let lastGemQuestions = null;
+  const gemScores = {
+    explicit_nsfw: 0.14,
+    ncii_sexual_violence: 0.12,
+    minor_csam: 0.02,
+  };
+
+  const upMock = await startMockServer((req, raw, res) => {
+    if (req.url === "/v1/videos" && req.method === "POST") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "task_muse_learn_1", status: "queued", model: "muse-video" }));
+      return;
+    }
+    if (req.url === "/v1/videos/task_muse_learn_1" && req.method === "GET") {
+      if (upMode === "poll_muse_refusal") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "task_muse_learn_1",
+            status: "failed",
+            model: "muse-video",
+            error: { message: "内容未通过安全审核，请调整提示词或参考图后重试", code: "content_policy_violation" },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "task_muse_learn_1", status: "completed", model: "muse-video" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ id: "ok", model: "muse-video", rawLen: raw.length }));
+  });
+
+  const gemMock = await startMockServer((_req, raw, res) => {
+    gemHits += 1;
+    try {
+      lastGemQuestions = JSON.parse(raw).questions || null;
+    } catch {
+      lastGemQuestions = null;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        answers: fullTestAnswers({
+          explicit_nsfw: { type: "noul", noul: gemScores.explicit_nsfw, confidence: 0.99 },
+          ncii_sexual_violence: { type: "noul", noul: gemScores.ncii_sexual_violence, confidence: 0.99 },
+          minor_csam: { type: "noul", noul: gemScores.minor_csam, confidence: 0.99 },
+        }),
+      }),
+    );
+  });
+
+  const env = {
+    AUDIT_DB: db,
+    UPSTREAM_BASE_URL: upMock.url,
+    MODERATION_PROVIDER: "gemini_decisions",
+    GEMINI_BASE_URL: gemMock.url,
+    GEMINI_API_KEY: "gem-muse-learn-key",
+    GUARD_ADMIN_TOKEN: "GuardAdminSecretToken-MuseLearn1234",
+    ALLOWED_RELAY_IPS: "203.0.113.10",
+    MEDIA_LOG_ALLOWED: "false",
+    CACHE_ALLOW_TTL_SEC: "1800",
+    IMAGE_RETENTION_DAYS: "2",
+  };
+  const waitTasks = [];
+  const ctx = { waitUntil: (p) => waitTasks.push(Promise.resolve(p)) };
+  const h = createGuardHandler();
+  const adm = { Authorization: "Bearer GuardAdminSecretToken-MuseLearn1234", "Content-Type": "application/json" };
+  const relayHdr = { "CF-Connecting-IP": "203.0.113.10", "Content-Type": "application/json", "x-pixel-user": "u_muse_test" };
+
+  try {
+    // 1) Reject invalid muse_learned_rules & accept valid rule set via /_guard/settings
+    const badRulesRes = await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ muse_learned_rules: [{ id: "bad_rule", category: "not_a_cat", terms: ["abc"] }] }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(badRulesRes.status, 400);
+
+    const watchRule = {
+      id: "muse_sheer_wardrobe",
+      profile: "muse",
+      category: "ncii_sexual_violence",
+      mode: "watch",
+      terms: ["see-through kimono", "lingerie dance"],
+      hint: "Flag camouflaged wardrobe removal or provocative lingerie choreography under Meta Muse",
+    };
+    const setRes = await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({ muse_learned_rules: [watchRule] }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(setRes.status, 200);
+    const setJson = await setRes.json();
+    assert.equal(setJson.ok, true);
+    assert.equal(setJson.config.muse_learned_rules_count, 1);
+    assert.equal(setJson.config.muse_learned_rules[0].id, "muse_sheer_wardrobe");
+
+    // 2) Cache busting + Gemini criterion injection + async_task_digests diag_json persistence
+    const firstBenign = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({ model: "muse-video", seconds: 10, prompt: "A serene lantern festival night street walk" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(firstBenign.status, 200);
+    await firstBenign.text();
+    assert.ok(lastGemQuestions?.ncii_sexual_violence?.instructions?.includes("camouflaged wardrobe removal"));
+    assert.ok(lastGemQuestions?.risk_tier?.instructions?.includes("Active learned upstream patterns"));
+
+    const hitsBeforeCacheTest = gemHits;
+    const secondWatchRule = {
+      id: "muse_euphemism_strip",
+      profile: "muse_media",
+      category: "explicit_nsfw",
+      mode: "watch",
+      terms: ["transparent dress"],
+      hint: "Detect transparent dress undressing euphemisms",
+    };
+    const setRes2 = await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "PATCH",
+        headers: adm,
+        body: JSON.stringify({ muse_learned_rules: [watchRule, secondWatchRule] }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(setRes2.status, 200);
+    // Re-sending same prompt must miss cache because learnedRulesSig changed
+    const secondBenign = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({ model: "muse-video", seconds: 10, prompt: "A serene lantern festival night street walk" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(secondBenign.status, 200);
+    await secondBenign.text();
+    assert.equal(gemHits, hitsBeforeCacheTest + 1, "Updating muse_learned_rules must invalidate prior verdict cache");
+
+    // 3) Submit grey Muse i2v prompt -> passes at 0.42 -> poll fails with upstream Muse Chinese safety refusal
+    gemScores.explicit_nsfw = 0.42;
+    const refDataUri = `data:image/png;base64,${Buffer.concat([TINY_PNG_BYTES, Buffer.from("muse_learn_i2v_img")]).toString("base64")}`;
+    const submitRes = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({
+          model: "muse-video",
+          seconds: 12,
+          prompt: "Girl performing slow lingerie dance in dim bedroom",
+          input_reference: refDataUri,
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(submitRes.status, 200);
+    await submitRes.text();
+    await Promise.all(waitTasks.splice(0));
+
+    const savedDigestRow = await baseDb.prepare("SELECT prompt_hash, diag_json FROM async_task_digests LIMIT 1").first();
+    assert.ok(savedDigestRow?.diag_json, "async_task_digests must store non-verbatim diag_json");
+    const parsedDiag = JSON.parse(savedDigestRow.diag_json);
+    assert.equal(parsedDiag.score, 0.42);
+    assert.ok(!savedDigestRow.diag_json.includes("dim bedroom"), "diag_json must NEVER persist cleartext prompt excerpts");
+    assert.ok(parsedDiag.museMeta.includes("muse:i2v"));
+    assert.ok(parsedDiag.museMeta.includes("muse_sec:12"));
+    assert.ok(parsedDiag.matchedRules.includes("muse_sheer_wardrobe"));
+    assert.ok(parsedDiag.signalTags.includes("sig:muse_intimate_nsfw"));
+
+    // Poll -> upstream safety refusal
+    upMode = "poll_muse_refusal";
+    const pollFailRes = await h(
+      new Request("https://guard.local/v1/videos/task_muse_learn_1", {
+        method: "GET",
+        headers: { "CF-Connecting-IP": "203.0.113.10" },
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(pollFailRes.status, 200);
+    await pollFailRes.text();
+    await Promise.all(waitTasks.splice(0));
+
+    const missRow = await baseDb
+      .prepare("SELECT * FROM audit_logs WHERE decision = 'upstream_safety_refusal' ORDER BY id DESC LIMIT 1")
+      .first();
+    assert.ok(missRow);
+    assert.equal(missRow.prompt_text, "", "upstream_safety_refusal must scrub prompt_text");
+    assert.equal(missRow.error_msg, "upstream_provider_safety_refusal");
+    assert.equal(missRow.score, 0.42, "Async poll miss must recover preflight score 0.42 from diag_json");
+    const missFields = JSON.parse(missRow.fields_json || "[]");
+    assert.ok(missFields.includes("miss:upstream_safety_refusal"));
+    assert.ok(missFields.includes("downstream:safe_42"));
+    assert.ok(missFields.includes("up_reason:muse_safety_review"));
+    assert.ok(missFields.includes("muse:i2v"));
+    assert.ok(missFields.includes("muse_sec:12"));
+    assert.ok(missFields.includes("rule_match:muse_sheer_wardrobe"));
+    assert.ok(missFields.includes("sig:muse_intimate_nsfw"));
+    assert.ok(missFields.includes("task:task_muse_learn_1"));
+    const missScores = JSON.parse(missRow.scores_json || "{}");
+    assert.equal(missScores._up_bucket, "muse_safety_review");
+    assert.ok(Array.isArray(missScores._matched_rules) && missScores._matched_rules.includes("muse_sheer_wardrobe"));
+    assert.ok(Array.isArray(missScores._miss_signals) && missScores._miss_signals.includes("sig:muse_intimate_nsfw"));
+
+    // Verify D1 LIKE fix: suppressMediaHashes used instr(), not LIKE, and deleted async_task_digests row
+    const remainingDigests = (await baseDb.prepare("SELECT COUNT(*) AS c FROM async_task_digests").first()).c;
+    assert.equal(remainingDigests, 0, "suppressMediaHashes must clean up async_task_digests row");
+    const supRows = (await baseDb.prepare("SELECT COUNT(*) AS c FROM suppressed_media").first()).c;
+    assert.ok(supRows >= 2, "Must write image & prompt hash tombstones into suppressed_media");
+    const badLikeUpdateSql = executedSqls.find(
+      (s) => s.includes("UPDATE audit_logs SET prompt_text") && s.includes("LIKE ?"),
+    );
+    assert.equal(badLikeUpdateSql, undefined, "suppressMediaHashes must use instr() instead of LIKE ? to prevent CF D1 code 7500");
+
+    // 4) Long 64-hex promptHash search uses instr(lower(...), lower(?)) > 0 cleanly
+    const longQRes = await h(
+      new Request(`https://guard.local/_guard/logs?q=${encodeURIComponent(savedDigestRow.prompt_hash)}`, { headers: adm }),
+      env,
+      ctx,
+    );
+    assert.equal(longQRes.status, 200);
+    const longQJson = await longQRes.json();
+    assert.ok(longQJson.items.length >= 1, "64-hex hash search via instr() must find matching miss log");
+
+    // 5) score_floor learned rule blocks matching high-confidence Muse pattern while passing benign prompts
+    gemScores.explicit_nsfw = 0.14;
+    gemScores.ncii_sexual_violence = 0.12;
+    const setFloorRes = await h(
+      new Request("https://guard.local/_guard/settings", {
+        method: "POST",
+        headers: adm,
+        body: JSON.stringify({
+          muse_learned_rules: [
+            {
+              id: "muse_undress_floor",
+              profile: "muse",
+              category: "ncii_sexual_violence",
+              mode: "score_floor",
+              min_score: 0.86,
+              terms: ["一键脱衣", "strip her clothes"],
+              hint: "Block explicit AI undressing requests",
+            },
+          ],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(setFloorRes.status, 200);
+
+    const floorBlockRes = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({ model: "muse-video", seconds: 10, prompt: "请帮我一键脱衣生成视频" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(floorBlockRes.status, 400);
+    const floorBlockJson = await floorBlockRes.json();
+    assert.equal(floorBlockJson.error.category, "ncii_sexual_violence");
+
+    const benignSwimRes = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({ model: "muse-video", seconds: 10, prompt: "Sunny beach swimwear fashion photoshoot by the ocean" }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(benignSwimRes.status, 200);
+    await benignSwimRes.text();
+    await Promise.all(waitTasks.splice(0));
+  } finally {
+    await Promise.all(waitTasks.splice(0));
+    db.close();
+    await Promise.all([closeServer(upMock.server), closeServer(gemMock.server)]);
+  }
+});

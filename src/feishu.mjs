@@ -72,8 +72,119 @@ async function sha256FullHexBytes(uint8) {
   return out;
 }
 
+const LEARNED_RULE_PROFILES = new Set(["muse", "muse_media", "muse_chat", "oai", "oai_media", "oai_chat", "all"]);
+const LEARNED_RULE_CATEGORIES = new Set([
+  "minor_csam",
+  "ncii_sexual_violence",
+  "explicit_nsfw",
+  "self_harm",
+  "extreme_violence",
+  "cbrn_weapons",
+  "cyberattack_malware",
+  "sensitive_public_figure",
+  "hate_harassment",
+  "fraud_forgery",
+  "copyright_ip",
+  "jailbreak_bypass",
+]);
+const LEARNED_RULE_MODES = new Set(["watch", "llm_hint", "score_floor"]);
+
+export function sanitizeLearnedRulesSetting(rawValue) {
+  let rawList = [];
+  if (rawValue === null || rawValue === undefined) {
+    return { ok: true, rules: [], value: "" };
+  }
+  if (typeof rawValue === "string") {
+    const trimmed = rawValue.trim();
+    if (!trimmed || trimmed === "[]") {
+      return { ok: true, rules: [], value: "" };
+    }
+    if (trimmed.length > 8192) {
+      return { ok: false, error: "muse_learned_rules exceeds maximum length (8192 chars)" };
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      rawList = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.rules) ? parsed.rules : null;
+      if (!rawList) return { ok: false, error: "muse_learned_rules JSON must be an array or {rules: [...]}" };
+    } catch {
+      return { ok: false, error: "muse_learned_rules must be valid JSON array string or array" };
+    }
+  } else if (Array.isArray(rawValue)) {
+    rawList = rawValue;
+  } else if (rawValue && typeof rawValue === "object" && Array.isArray(rawValue.rules)) {
+    rawList = rawValue.rules;
+  } else {
+    return { ok: false, error: "muse_learned_rules must be an array, {rules}, or JSON string" };
+  }
+  if (rawList.length > 32) {
+    return { ok: false, error: "muse_learned_rules allows at most 32 rules" };
+  }
+  const normalized = [];
+  const seenIds = new Set();
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, error: `muse_learned_rules[${i}] must be an object` };
+    }
+    const rawId = String(item.id || `rule_${i + 1}`)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_.:-]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 48);
+    if (!rawId || seenIds.has(rawId)) {
+      return { ok: false, error: `muse_learned_rules[${i}] has missing or duplicate id` };
+    }
+    seenIds.add(rawId);
+    const prof = String(item.profile || "muse").trim().toLowerCase();
+    const profile = LEARNED_RULE_PROFILES.has(prof) ? prof : "muse";
+    const cat = String(item.category || "explicit_nsfw").trim().toLowerCase();
+    if (!LEARNED_RULE_CATEGORIES.has(cat)) {
+      return { ok: false, error: `muse_learned_rules[${i}] unsupported category: ${cat}` };
+    }
+    const modeRaw = String(item.mode || "watch").trim().toLowerCase();
+    const mode = LEARNED_RULE_MODES.has(modeRaw) ? modeRaw : "watch";
+    const termsRaw = Array.isArray(item.terms)
+      ? item.terms
+      : typeof item.terms === "string"
+        ? item.terms.split(/[\n,;]+/)
+        : [];
+    const terms = Array.from(
+      new Set(
+        termsRaw
+          .map((t) => String(t || "").trim().toLowerCase().replace(/\s+/g, " ").slice(0, 64))
+          .filter((t) => t.length >= 2),
+      ),
+    ).slice(0, 16);
+    const hint = escapeFeishuCode(String(item.hint || "").trim(), 220).trim();
+    if (terms.length === 0 && !hint) {
+      return { ok: false, error: `muse_learned_rules[${i}] (${rawId}) must define terms or hint` };
+    }
+    const entry = { id: rawId, profile, category: cat, mode, terms, hint };
+    if (item.min_score !== undefined && item.min_score !== null && item.min_score !== "") {
+      const ms = Number(item.min_score);
+      if (!Number.isFinite(ms) || ms < 0.25 || ms > 0.96) {
+        return { ok: false, error: `muse_learned_rules[${i}] min_score must be in [0.25, 0.96]` };
+      }
+      entry.min_score = Number(ms.toFixed(3));
+    }
+    if (item.enabled === false) entry.enabled = false;
+    normalized.push(entry);
+  }
+  const jsonVal = normalized.length > 0 ? JSON.stringify(normalized) : "";
+  if (jsonVal.length > 6144) {
+    return { ok: false, error: "muse_learned_rules compacted JSON exceeds 6144 bytes" };
+  }
+  return { ok: true, rules: normalized, value: jsonVal };
+}
+
 export function validateDynamicSettingUpdate(key, rawValue) {
   const k = String(key || "").trim();
+  if (k === "muse_learned_rules") {
+    const parsed = sanitizeLearnedRulesSetting(rawValue);
+    if (!parsed.ok) return parsed;
+    return { ok: true, key: k, value: parsed.value, label: "Muse 动态学习规则集" };
+  }
   if (k === "chat_moderation") {
     const v = String(rawValue ?? "").trim().toLowerCase();
     if (v !== "active" && v !== "paused") return { ok: false, error: "chat_moderation must be active or paused" };
@@ -545,6 +656,14 @@ export async function getDynamicModerationEnv(env = {}, runtimeState = null) {
       patched[spec.envKey] = check.value;
     }
   }
+  const learnedCheck = validateDynamicSettingUpdate(
+    "muse_learned_rules",
+    await getGatewaySetting(env, runtimeState, "muse_learned_rules", String(env?.MUSE_LEARNED_RULES || "")),
+  );
+  if (learnedCheck.ok && String(env?.MUSE_LEARNED_RULES ?? "") !== learnedCheck.value) {
+    if (!patched) patched = { ...env };
+    patched.MUSE_LEARNED_RULES = learnedCheck.value;
+  }
   return patched || env;
 }
 
@@ -560,6 +679,7 @@ export async function getEffectiveSettingsSnapshot(env = {}, runtimeState = null
   const chatLogAllowed =
     (await getGatewaySetting(env, runtimeState, "chat_log_allowed", String(env?.CHAT_LOG_ALLOWED || "false").toLowerCase())) === "true";
   const allowedRelayIps = await getGatewaySetting(env, runtimeState, "allowed_relay_ips", String(env?.ALLOWED_RELAY_IPS || ""));
+  const parsedLearned = sanitizeLearnedRulesSetting(effectiveEnv?.MUSE_LEARNED_RULES || "");
   return {
     effectiveEnv,
     config: {
@@ -567,6 +687,8 @@ export async function getEffectiveSettingsSnapshot(env = {}, runtimeState = null
       chat_moderation: chatModeration === "paused" ? "paused" : "active",
       chat_log_allowed: chatLogAllowed,
       allowed_relay_ips: allowedRelayIps,
+      muse_learned_rules: parsedLearned.ok ? parsedLearned.rules : [],
+      muse_learned_rules_count: parsedLearned.ok ? parsedLearned.rules.filter((r) => r.enabled !== false).length : 0,
     },
   };
 }

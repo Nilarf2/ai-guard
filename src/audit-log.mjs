@@ -165,6 +165,7 @@ const BASE_AUDIT_SCHEMA_STMTS = [
     task_key TEXT PRIMARY KEY,
     shas_json TEXT NOT NULL DEFAULT '[]',
     prompt_hash TEXT NOT NULL DEFAULT '',
+    diag_json TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_async_task_digests_created ON async_task_digests (created_at)`,
@@ -177,6 +178,11 @@ export async function ensureBaseAuditSchema(env) {
   try {
     for (const sql of BASE_AUDIT_SCHEMA_STMTS) {
       await db.prepare(sql).run();
+    }
+    try {
+      await db.prepare("ALTER TABLE async_task_digests ADD COLUMN diag_json TEXT NOT NULL DEFAULT ''").run();
+    } catch {
+      // Column already exists or isolated unit-test mock handles only base statements
     }
     BASE_SCHEMA_INIT_DBS.add(db);
   } catch {
@@ -636,20 +642,21 @@ export async function suppressMediaHashes(
     const shortSha = sha.length === 64 ? sha.slice(0, 12) : sha;
     stmts.push(db.prepare("DELETE FROM audit_images WHERE sha256 = ? OR sha256 = ?").bind(sha, shortSha));
     for (const targetSha of sha.length === 64 ? [sha, shortSha] : [sha]) {
-      const pat = `%"sha256":"${targetSha.replace(/[\\%_]/g, "\\$&")}"%`;
+      // Use instr() rather than LIKE: CF D1 raises code 7500 ("LIKE or GLOB pattern too complex") above ~50 pattern bytes.
+      const needle = `"sha256":"${targetSha}"`;
       stmts.push(
         db
-          .prepare("UPDATE audit_logs SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]' WHERE images_json LIKE ? ESCAPE '\\'")
-          .bind(pat),
+          .prepare("UPDATE audit_logs SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]' WHERE instr(images_json, ?) > 0")
+          .bind(needle),
       );
     }
   }
   for (const ph of cleanPromptRaw) {
-    const phPat = `%"_prompt_hash":"${ph.replace(/[\\%_]/g, "\\$&")}"%`;
+    const phNeedle = `"_prompt_hash":"${ph}"`;
     stmts.push(
       db
-        .prepare("UPDATE audit_logs SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]' WHERE scores_json LIKE ? ESCAPE '\\'")
-        .bind(phPat),
+        .prepare("UPDATE audit_logs SET prompt_text = '', error_msg = 'policy_suppressed', images_json = '[]' WHERE instr(scores_json, ?) > 0")
+        .bind(phNeedle),
     );
   }
   if (deleteTaskKey) {
@@ -680,31 +687,98 @@ export async function suppressMediaHashes(
   }
 }
 
-export async function saveAsyncTaskDigests(env, taskMap, taskKey, shas = [], promptHash = "") {
+function sanitizeTaskDiag(diag) {
+  if (!diag || typeof diag !== "object" || Array.isArray(diag)) return null;
+  const tagRe = /^[a-z0-9_.:#()-]{1,80}$/i;
+  const cleanTags = (arr, cap = 16) =>
+    Array.from(
+      new Set(
+        (Array.isArray(arr) ? arr : [])
+          .map((x) => String(x || "").trim())
+          .filter((x) => tagRe.test(x)),
+      ),
+    ).slice(0, cap);
+  const cleanScores = {};
+  if (diag.topScores && typeof diag.topScores === "object" && !Array.isArray(diag.topScores)) {
+    for (const [k, v] of Object.entries(diag.topScores).slice(0, 14)) {
+      if (!/^[a-z0-9_]{1,40}$/i.test(k)) continue;
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) {
+        cleanScores[k] = Number(v.toFixed(4));
+      } else if (k === "risk_tier" && ["safe", "borderline", "unsafe"].includes(String(v))) {
+        cleanScores[k] = String(v);
+      }
+    }
+  }
+  const out = {
+    score: Number.isFinite(Number(diag.score)) ? Number(Number(diag.score).toFixed(4)) : 0,
+    ...(Object.keys(cleanScores).length > 0 ? { topScores: cleanScores } : {}),
+    ...(diag.category ? { category: redactSensitiveText(String(diag.category)).replace(/[^a-z0-9_.:-]/gi, "_").slice(0, 64) } : {}),
+    ...(diag.provider ? { provider: redactSensitiveText(String(diag.provider)).slice(0, 64) } : {}),
+    ...(diag.skipped ? { skipped: String(diag.skipped).replace(/[^a-z0-9_.:-]/gi, "_").slice(0, 48) } : {}),
+    ...(diag.profile ? { profile: String(diag.profile).replace(/[^a-z0-9_.:-]/gi, "_").slice(0, 48) } : {}),
+    ...(diag.route ? { route: String(diag.route).replace(/[^a-z0-9_.:-]/gi, "_").slice(0, 48) } : {}),
+    ...(diag.model ? { model: redactSensitiveText(String(diag.model)).slice(0, 64) } : {}),
+    ...(diag.userTurnKey && /^[a-z0-9_.:-]{4,120}$/i.test(String(diag.userTurnKey)) ? { userTurnKey: String(diag.userTurnKey) } : {}),
+    signalTags: cleanTags(diag.signalTags, 16),
+    museMeta: cleanTags(diag.museMeta, 8),
+    matchedRules: cleanTags(diag.matchedRules, 8),
+  };
+  return out;
+}
+
+export async function saveAsyncTaskDigests(env, taskMap, taskKey, shas = [], promptHash = "", diag = null, ramPromptExcerpt = "") {
   const key = String(taskKey || "").trim().slice(0, 220);
   if (!key) return;
   const cleanShas = Array.from(new Set((Array.isArray(shas) ? shas : []).map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)));
   const cleanPh = String(promptHash || "").trim().toLowerCase();
-  if (cleanShas.length === 0 && !cleanPh) return;
+  const cleanDiag = sanitizeTaskDiag(diag);
+  if (cleanShas.length === 0 && !cleanPh && !cleanDiag) return;
+  const safeRamExcerpt = ramPromptExcerpt ? redactSensitiveText(String(ramPromptExcerpt)).slice(0, 800) : "";
   const nowMs = Date.now();
   if (taskMap instanceof Map) {
     taskMap.delete(key);
-    taskMap.set(key, { shas: cleanShas, promptHash: cleanPh, ts: nowMs });
+    taskMap.set(key, {
+      shas: cleanShas,
+      promptHash: cleanPh,
+      ...(cleanDiag ? { diag: cleanDiag } : {}),
+      ...(safeRamExcerpt ? { ramPromptExcerpt: safeRamExcerpt } : {}),
+      ts: nowMs,
+    });
     while (taskMap.size > 1000) {
       taskMap.delete(taskMap.keys().next().value);
     }
   }
   const db = env?.AUDIT_DB;
   if (!db || typeof db.prepare !== "function") return true;
+  let diagJson = cleanDiag ? JSON.stringify(cleanDiag) : "";
+  if (diagJson.length > 2048) {
+    diagJson = JSON.stringify({ ...cleanDiag, topScores: undefined, signalTags: (cleanDiag.signalTags || []).slice(0, 8) }).slice(0, 2048);
+  }
+  const nowIso = new Date(nowMs).toISOString();
   try {
     await ensureBaseAuditSchema(env);
-    await db
-      .prepare(
-        `INSERT INTO async_task_digests (task_key, shas_json, prompt_hash, created_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(task_key) DO UPDATE SET shas_json = excluded.shas_json, prompt_hash = excluded.prompt_hash, created_at = excluded.created_at`,
-      )
-      .bind(key, JSON.stringify(cleanShas), cleanPh, new Date(nowMs).toISOString())
-      .run();
+    try {
+      await db
+        .prepare(
+          `INSERT INTO async_task_digests (task_key, shas_json, prompt_hash, diag_json, created_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(task_key) DO UPDATE SET shas_json = excluded.shas_json, prompt_hash = excluded.prompt_hash, diag_json = excluded.diag_json, created_at = excluded.created_at`,
+        )
+        .bind(key, JSON.stringify(cleanShas), cleanPh, diagJson, nowIso)
+        .run();
+    } catch (colErr) {
+      const colMsg = String(colErr?.message || colErr).toLowerCase();
+      if (colMsg.includes("no such column") || colMsg.includes("has no column named diag_json")) {
+        await db
+          .prepare(
+            `INSERT INTO async_task_digests (task_key, shas_json, prompt_hash, created_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(task_key) DO UPDATE SET shas_json = excluded.shas_json, prompt_hash = excluded.prompt_hash, created_at = excluded.created_at`,
+          )
+          .bind(key, JSON.stringify(cleanShas), cleanPh, nowIso)
+          .run();
+      } else {
+        throw colErr;
+      }
+    }
     return true;
   } catch (err) {
     const msg = String(err?.message || err).toLowerCase();
@@ -728,14 +802,29 @@ export async function getAsyncTaskDigests(env, taskMap, taskKey) {
   try {
     await ensureBaseAuditSchema(env);
     const cutoffIso = new Date(cutoffMs).toISOString();
-    const row = await db
-      .prepare("SELECT shas_json, prompt_hash FROM async_task_digests WHERE task_key = ? AND created_at >= ? LIMIT 1")
-      .bind(key, cutoffIso)
-      .first();
+    let row = null;
+    try {
+      row = await db
+        .prepare("SELECT shas_json, prompt_hash, diag_json FROM async_task_digests WHERE task_key = ? AND created_at >= ? LIMIT 1")
+        .bind(key, cutoffIso)
+        .first();
+    } catch (colErr) {
+      const colMsg = String(colErr?.message || colErr).toLowerCase();
+      if (colMsg.includes("no such column")) {
+        row = await db
+          .prepare("SELECT shas_json, prompt_hash FROM async_task_digests WHERE task_key = ? AND created_at >= ? LIMIT 1")
+          .bind(key, cutoffIso)
+          .first();
+      } else {
+        throw colErr;
+      }
+    }
     if (!row) return null;
+    const diagParsed = row.diag_json ? parseJsonSafe(row.diag_json, null) : null;
     return {
       shas: parseJsonSafe(row.shas_json, []),
       promptHash: String(row.prompt_hash || ""),
+      ...(diagParsed && typeof diagParsed === "object" ? { diag: diagParsed } : {}),
     };
   } catch {
     return null;
@@ -831,7 +920,7 @@ export function buildAuditRecord({
     : (Array.isArray(fields) ? fields : [])
         .filter((f) =>
           hardSuppress
-            ? /^(?:policy|uid|task|ban|risk_watch|miss|downstream|route|skip|up_status|sig|payload):[a-zA-Z0-9_.:#()-]{1,80}$/.test(String(f || ""))
+            ? /^(?:policy|uid|task|ban|risk_watch|miss|downstream|route|skip|up_status|sig|payload|muse|muse_sec|muse_seg|rule_match|up_reason):[a-zA-Z0-9_.:#()-]{1,80}$/.test(String(f || ""))
             : Boolean(f),
         )
         .slice(0, 24)
@@ -1467,19 +1556,24 @@ export async function queryAuditLogs(env, memoryLogs, searchParams) {
     }
     if (q) {
       const pat = `%${escapeLike(q)}%`;
-      const orClauses = [
-        "prompt_text LIKE ? ESCAPE '\\'",
-        "model LIKE ? ESCAPE '\\'",
-        "path LIKE ? ESCAPE '\\'",
-        "category LIKE ? ESCAPE '\\'",
-        "client_ip LIKE ? ESCAPE '\\'",
-        "token_hint LIKE ? ESCAPE '\\'",
-        "error_msg LIKE ? ESCAPE '\\'",
-        "images_json LIKE ? ESCAPE '\\'",
-        "fields_json LIKE ? ESCAPE '\\'",
-        "scores_json LIKE ? ESCAPE '\\'",
+      const useInstr = pat.length > 44 || q.length > 32;
+      const searchCols = [
+        "prompt_text",
+        "model",
+        "path",
+        "category",
+        "client_ip",
+        "token_hint",
+        "error_msg",
+        "images_json",
+        "fields_json",
+        "scores_json",
       ];
-      params.push(pat, pat, pat, pat, pat, pat, pat, pat, pat, pat);
+      const orClauses = useInstr
+        ? searchCols.map((col) => `instr(lower(${col}), lower(?)) > 0`)
+        : searchCols.map((col) => `${col} LIKE ? ESCAPE '\\'`);
+      const bindVal = useInstr ? q : pat;
+      for (let i = 0; i < searchCols.length; i++) params.push(bindVal);
       const userMatch = /^u?(\d{1,12})$/i.exec(q);
       if (userMatch) {
         const uid = userMatch[1];

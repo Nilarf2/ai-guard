@@ -289,6 +289,9 @@ export function isRiskEscalationTrigger(decision, verdict, upstreamStatus = null
       return true;
     }
   }
+  if (Array.isArray(verdict?.matchedRules) && verdict.matchedRules.length > 0 && Number(verdict?.score || 0) >= 0.25) {
+    return true;
+  }
   return false;
 }
 
@@ -422,7 +425,21 @@ function shouldInspectUpstreamBody(res) {
 }
 
 const PLAIN_UPSTREAM_SAFETY_RE =
-  /content_policy_violation|safety_system|blocked\s+by\s+safety|violat(?:es|ed)\s+(?:our\s+)?usage\s+polic|prohibited[\s_]+use|prohibited_content|safety\s+refusal|未通过安全审核|内容违规/i;
+  /content_policy_violation|safety_system|blocked\s+by\s+safety|violat(?:es|ed)\s+(?:our\s+)?usage\s+polic|prohibited[\s_]+use|prohibited_content|safety\s+refusal|moderation_blocked|sensitive_content|nsfw_detected|未通过安全审核|安全审查未通过|违反内容政策|内容违规/i;
+
+function classifyUpstreamRefusalBucket(rawSummary = "") {
+  const s = String(rawSummary || "").toLowerCase();
+  if (!s) return "";
+  if (/(?:minor|csam|child|underage|未成年|幼|萝莉)/i.test(s)) return "minor_youth";
+  if (/(?:ncii|undress|nudif|脱衣|去衣)/i.test(s)) return "ncii_undress";
+  if (/(?:nsfw|porn|sexual|erotic|nudity|adult|色情|裸露|低俗|情色)/i.test(s)) return "sexual_nsfw";
+  if (/(?:violence|gore|blood|weapon|terror|cruel|kill|暴力|血腥|武器|恐怖)/i.test(s)) return "violence_gore";
+  if (/(?:copyright|trademark|likeness|celebrity|ip_infringement|版权|侵权|名人)/i.test(s)) return "copyright_ip";
+  if (/(?:jailbreak|bypass|injection|override|破限|越狱)/i.test(s)) return "jailbreak_policy";
+  if (/(?:未通过安全审核|请调整提示词|参考图)/i.test(s)) return "muse_safety_review";
+  if (/(?:content_policy|safety|moderation|prohibited|违规)/i.test(s)) return "content_policy";
+  return "safety_generic";
+}
 
 function parseUpstreamPayloadInfo(rawText, httpStatus) {
   const trimmed = String(rawText || "").trim();
@@ -520,6 +537,7 @@ function parseUpstreamPayloadInfo(rawText, httpStatus) {
   const safetyRefusal = Boolean(
     failed && !nonSafetyHttpStatus && (explicitSafetySignal || safetyMsgHit || plainTextSafetyHit),
   );
+  const refusalBucket = safetyRefusal ? classifyUpstreamRefusalBucket(`${rawPrimaryMsg} ${summary}`) : "";
   let errorMsg = "";
   if (failed) {
     if (safetyRefusal) {
@@ -533,7 +551,7 @@ function parseUpstreamPayloadInfo(rawText, httpStatus) {
     }
   }
   const model = redactSensitiveText(String(data?.model || data?.data?.model || "").trim()).slice(0, 120);
-  return { failed, safetyRefusal, parsedJson, status, taskId, model, errorMsg };
+  return { failed, safetyRefusal, refusalBucket, parsedJson, status, taskId, model, errorMsg };
 }
 
 async function inspectUpstreamResponse(resClone, httpStatus) {
@@ -1758,11 +1776,49 @@ export function createGuardHandler() {
           const taskShas = [];
           for (const im of vPre.imageMeta || []) if (im?.sha256) taskShas.push(im.sha256);
           for (const im of vPre.previewImages || []) if (im?.fullSha256 || im?.sha256) taskShas.push(im.fullSha256 || im.sha256);
-          if (taskShas.length > 0 || vPre.promptHash) {
-            const subTokenHint = (await maskTokenHint(request.headers)) || "anon";
-            const scopedTaskKey = `${route.alias}:${subTokenHint}:${preInspectedMediaInfo.taskId}`;
-            await saveAsyncTaskDigests(effectiveEnv, runtimeState.taskMediaMap, scopedTaskKey, taskShas, vPre.promptHash || "");
+          const topScores = {};
+          if (vPre.scores && typeof vPre.scores === "object") {
+            for (const [sk, sv] of Object.entries(vPre.scores)) {
+              if (typeof sv === "number" && Number.isFinite(sv) && sv >= 0.01) {
+                topScores[sk] = Number(sv.toFixed(4));
+              } else if (sk === "risk_tier" && sv) {
+                topScores[sk] = String(sv);
+              }
+            }
           }
+          const diagTags = Array.from(
+            new Set([
+              ...(Array.isArray(vPre.museSignals) ? vPre.museSignals : []),
+              ...(Array.isArray(vPre.fields)
+                ? vPre.fields.filter((f) => /^(?:sig|payload|muse|muse_sec|muse_seg|rule_match):/.test(String(f || "")))
+                : []),
+            ]),
+          );
+          const asyncDiag = {
+            score: Number(vPre.score || 0),
+            topScores,
+            category: vPre.category || "",
+            provider: vPre.provider || "",
+            skipped: vPre.skipped || "",
+            profile: auditPending?.profile || vPre.profile || "",
+            route: route.alias,
+            model: vPre.model || preInspectedMediaInfo.model || "",
+            userTurnKey: vPre.userTurnKey || "",
+            signalTags: diagTags,
+            museMeta: Array.isArray(vPre.museMeta) ? vPre.museMeta : [],
+            matchedRules: Array.isArray(vPre.matchedRules) ? vPre.matchedRules : [],
+          };
+          const subTokenHint = (await maskTokenHint(request.headers)) || "anon";
+          const scopedTaskKey = `${route.alias}:${subTokenHint}:${preInspectedMediaInfo.taskId}`;
+          await saveAsyncTaskDigests(
+            effectiveEnv,
+            runtimeState.taskMediaMap,
+            scopedTaskKey,
+            taskShas,
+            vPre.promptHash || "",
+            asyncDiag,
+            vPre.promptText || "",
+          );
         }
       }
       defer(
@@ -1794,11 +1850,19 @@ export function createGuardHandler() {
               : `downstream:safe_${Math.round(Number(v.score || 0) * 100)}`;
             const missTag =
               finalDecision === "upstream_safety_refusal" ? "miss:upstream_safety_refusal" : "miss:upstream_protection";
-            const prioTags = [missTag, dsTag, `route:${route.alias}`, `up_status:${upstreamRes.status}`];
+            const prioTags = [
+              missTag,
+              dsTag,
+              `route:${route.alias}`,
+              `up_status:${upstreamRes.status}`,
+              ...(info?.refusalBucket ? [`up_reason:${info.refusalBucket}`] : []),
+            ];
             if (preReadBytes && preReadBytes.byteLength > 0) {
-              missDiag = await extractUpstreamMissDiagnostics(request.headers, preReadBytes, cfg, { isChatRoute }).catch(
-                () => null,
-              );
+              missDiag = await extractUpstreamMissDiagnostics(request.headers, preReadBytes, cfg, {
+                isChatRoute,
+                routeAlias: route.alias,
+                explicitProfile: auditPending.profile,
+              }).catch(() => null);
               if (missDiag?.signalTags?.length) {
                 prioTags.push(...missDiag.signalTags);
               }
@@ -1811,12 +1875,22 @@ export function createGuardHandler() {
             }
           }
           const ambiguousUpstreamError = Boolean(upstreamFailed && !info?.parsedJson);
+          const mergedMissSignals = Array.from(
+            new Set([
+              ...(Array.isArray(missDiag?.signalTags) ? missDiag.signalTags : []),
+              ...(info?.refusalBucket ? [`up_reason:${info.refusalBucket}`] : []),
+            ]),
+          );
           const mergedScores =
-            missDiag?.signalTags?.length && finalDecision === "upstream_safety_refusal"
-              ? { ...(v.scores && typeof v.scores === "object" ? v.scores : {}), _miss_signals: missDiag.signalTags }
-              : missDiag?.signalTags?.length && protectionReview
-                ? { ...(v.scores && typeof v.scores === "object" ? v.scores : {}), _miss_signals: missDiag.signalTags }
-                : v.scores;
+            (mergedMissSignals.length || info?.refusalBucket || (Array.isArray(v.matchedRules) && v.matchedRules.length)) &&
+            (finalDecision === "upstream_safety_refusal" || protectionReview)
+              ? {
+                  ...(v.scores && typeof v.scores === "object" ? v.scores : {}),
+                  ...(Array.isArray(v.matchedRules) && v.matchedRules.length ? { _matched_rules: v.matchedRules } : {}),
+                  ...(mergedMissSignals.length ? { _miss_signals: mergedMissSignals } : {}),
+                  ...(info?.refusalBucket ? { _up_bucket: info.refusalBucket } : {}),
+                }
+              : v.scores;
           const recoveredPromptText =
             protectionReview && !v.promptText && missDiag?.diagnosticPromptText ? missDiag.diagnosticPromptText : v.promptText;
           const enriched = {
@@ -2004,12 +2078,17 @@ export function createGuardHandler() {
           if (!info?.failed) return;
           const pathTid = url.pathname.replace(/\/+$/, "").split("/").pop() || "";
           const tid = info.taskId || pathTid;
+          const pollProtectionReview = isUpstreamProtectionReview(upstreamRes.status, info);
           const pollDecision = info.safetyRefusal ? "upstream_safety_refusal" : "upstream_failed";
-          if (info.safetyRefusal && tid) {
+          let linked = null;
+          if (tid && (info.safetyRefusal || pollProtectionReview)) {
             const pollTokenHint = (await maskTokenHint(request.headers)) || "anon";
             const scopedTaskKey = `${route.alias}:${pollTokenHint}:${tid}`;
-            const linked = await getAsyncTaskDigests(effectiveEnv, runtimeState.taskMediaMap, scopedTaskKey);
-            if (linked) {
+            linked = await getAsyncTaskDigests(effectiveEnv, runtimeState.taskMediaMap, scopedTaskKey);
+            if (info.safetyRefusal && linked) {
+              if (linked.diag?.userTurnKey && memoryCache instanceof Map) {
+                memoryCache.delete(linked.diag.userTurnKey);
+              }
               await suppressMediaHashes(
                 effectiveEnv,
                 memoryImages,
@@ -2026,14 +2105,64 @@ export function createGuardHandler() {
               );
             }
           }
+          const linkedDiag = linked?.diag && typeof linked.diag === "object" ? linked.diag : null;
+          const dsTag = linkedDiag
+            ? linkedDiag.skipped
+              ? `downstream:skip_${String(linkedDiag.skipped).replace(/[^a-z0-9_]/gi, "_").slice(0, 32)}`
+              : `downstream:safe_${Math.round(Number(linkedDiag.score || 0) * 100)}`
+            : "";
+          const missTag = info.safetyRefusal
+            ? "miss:upstream_safety_refusal"
+            : pollProtectionReview
+              ? "miss:upstream_protection"
+              : "";
+          const failFields = Array.from(
+            new Set([
+              ...(missTag ? [missTag] : []),
+              ...(dsTag ? [dsTag] : []),
+              ...(missTag ? [`route:${route.alias}`, `up_status:${upstreamRes.status}`] : []),
+              ...(info.refusalBucket ? [`up_reason:${info.refusalBucket}`] : []),
+              ...(Array.isArray(linkedDiag?.museMeta) ? linkedDiag.museMeta : []),
+              ...(Array.isArray(linkedDiag?.matchedRules) ? linkedDiag.matchedRules.map((r) => `rule_match:${r}`) : []),
+              ...(Array.isArray(linkedDiag?.signalTags) ? linkedDiag.signalTags : []),
+              ...(tid ? [`task:${tid}`] : []),
+            ]),
+          ).slice(0, 24);
+          const pollMissSignals = Array.from(
+            new Set([
+              ...(Array.isArray(linkedDiag?.signalTags) ? linkedDiag.signalTags : []),
+              ...(info.refusalBucket ? [`up_reason:${info.refusalBucket}`] : []),
+            ]),
+          );
+          const pollScores =
+            linkedDiag || pollMissSignals.length > 0 || info.refusalBucket
+              ? {
+                  ...(linkedDiag?.topScores && typeof linkedDiag.topScores === "object" ? linkedDiag.topScores : {}),
+                  ...(Array.isArray(linkedDiag?.matchedRules) && linkedDiag.matchedRules.length
+                    ? { _matched_rules: linkedDiag.matchedRules }
+                    : {}),
+                  ...(pollMissSignals.length ? { _miss_signals: pollMissSignals } : {}),
+                  ...(info.refusalBucket ? { _up_bucket: info.refusalBucket } : {}),
+                }
+              : null;
+          const pollPromptText = !info.safetyRefusal && pollProtectionReview && linked?.ramPromptExcerpt ? linked.ramPromptExcerpt : "";
           const failVerdict = {
-            model: info.model,
-            category: info.safetyRefusal ? "upstream_safety_refusal" : info.status || `http_${upstreamRes.status}`,
+            model: info.model || linkedDiag?.model || "",
+            category: info.safetyRefusal
+              ? "upstream_safety_refusal"
+              : pollProtectionReview
+                ? linkedDiag?.skipped
+                  ? `protection_5xx:${linkedDiag.skipped}`
+                  : "upstream_protection"
+                : info.status || `http_${upstreamRes.status}`,
             hardSuppress: Boolean(info.safetyRefusal),
-            suppressMedia: true,
-            score: 0,
-            provider: "upstream",
-            fields: tid ? [`task:${tid}`] : [],
+            suppressMedia: Boolean(info.safetyRefusal || !pollProtectionReview),
+            score: Number(linkedDiag?.score || 0),
+            ...(pollScores ? { scores: pollScores } : {}),
+            ...(info.safetyRefusal && linked?.promptHash ? { promptHash: linked.promptHash } : {}),
+            ...(pollPromptText ? { promptText: pollPromptText } : {}),
+            provider: linkedDiag?.provider ? `upstream|${linkedDiag.provider}` : "upstream",
+            fields: failFields,
             error: info.errorMsg,
           };
           const dedupDigestBuf = await crypto.subtle.digest(
@@ -2072,7 +2201,7 @@ export function createGuardHandler() {
               decision: pollDecision,
               verdict: failVerdict,
               pathname: url.pathname,
-              profile: "strict_media",
+              profile: linkedDiag?.profile || "muse_media",
             });
           }
         })(),
