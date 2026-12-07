@@ -4957,3 +4957,244 @@ test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, se
     await Promise.all([closeServer(nodeProxy), closeServer(upMock.server), closeServer(gemMock.server), closeServer(oaiModMock.server)]);
   }
 });
+
+test("Downstream-pass / upstream-reject learning: 503 protection prompt recovery, 400 uturn eviction, custom_tool_call_output parsing, and invalid_multipart alert denoise", async () => {
+  const { createSqliteD1 } = await import("../src/sqlite-d1.mjs");
+  const { createGuardHandler } = await import("../src/proxy.mjs");
+  const db = createSqliteD1(":memory:");
+  let gemHits = 0;
+  let upstreamMode = "ok";
+  let feishuCalls = 0;
+
+  const upMock = await startMockServer((req, _raw, res) => {
+    if (req.url.includes("/feishu-hook")) {
+      feishuCalls += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: 0 }));
+      return;
+    }
+    if (upstreamMode === "protection_503") {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "此请求未通过安全审核，尚未发送至业务上游。请稍后重试或联系管理员。",
+            type: "upstream_error",
+            code: "request_protection_review_required",
+          },
+        }),
+      );
+      return;
+    }
+    if (upstreamMode === "safety_400") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "Your request was rejected as a result of our safety system.",
+            type: "invalid_request_error",
+            code: "content_policy_violation",
+          },
+        }),
+      );
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ id: "resp_learn_ok", output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }] }));
+  });
+
+  const gemMock = await startMockServer((_req, _raw, res) => {
+    gemHits += 1;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        answers: fullTestAnswers({
+          explicit_nsfw: { type: "noul", noul: 0.08, confidence: 0.99 },
+        }),
+      }),
+    );
+  });
+
+  const env = {
+    AUDIT_DB: db,
+    UPSTREAM_BASE_URL: upMock.url,
+    MODERATION_PROVIDER: "gemini_decisions",
+    GEMINI_BASE_URL: gemMock.url,
+    GEMINI_API_KEY: "gem-test-key",
+    GUARD_ADMIN_TOKEN: "GuardAdminSecretToken-9876543210",
+    ALLOWED_RELAY_IPS: "203.0.113.10",
+    CHAT_LOG_ALLOWED: "false",
+    CACHE_ALLOW_TTL_SEC: "1800",
+    SKIP_BENIGN_TOOL_LOOPS: "true",
+    ALERT_WEBHOOK_URL: `${upMock.url}/feishu-hook`,
+  };
+  const waitTasks = [];
+  const ctx = { waitUntil: (p) => waitTasks.push(Promise.resolve(p)) };
+  const h = createGuardHandler();
+  const adm = { Authorization: "Bearer GuardAdminSecretToken-9876543210" };
+  const relayHdr = { "CF-Connecting-IP": "203.0.113.10", "Content-Type": "application/json", "x-pixel-user": "u_learn_1" };
+
+  try {
+    // 1) custom_tool_call_output MUST be extracted & moderated (not skipped as empty_payload)
+    const customToolRes = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          input: [
+            { type: "custom_tool_call", call_id: "call_ct1", name: "apply_patch", input: "*** Begin Patch\n*** End Patch" },
+            { type: "custom_tool_call_output", call_id: "call_ct1", output: "Applied clean refactor patch to widget helper successfully." },
+          ],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(customToolRes.status, 200);
+    await customToolRes.text();
+    await Promise.all(waitTasks.splice(0));
+    assert.equal(gemHits, 1, "custom_tool_call_output should trigger Gemini moderation instead of empty_payload skip");
+
+    // 2) Turn 1 primes benign user turn -> Turn 2 skips via benign_tool_loop -> upstream throws 503 protection shield
+    const seedPrompt = "Help summarize our repository diagnostic workflow cleanly.";
+    const t1 = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          prompt_cache_key: "pck_learn_503",
+          input: [{ role: "user", content: seedPrompt }],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(t1.status, 200);
+    await t1.text();
+    await Promise.all(waitTasks.splice(0));
+    const hitsBeforeLoop = gemHits;
+
+    upstreamMode = "protection_503";
+    const t2 = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          prompt_cache_key: "pck_learn_503",
+          input: [
+            { role: "user", content: seedPrompt },
+            { type: "function_call", call_id: "fc_1", name: "read_log", arguments: '{"path":"debug.log"}' },
+            { type: "function_call_output", call_id: "fc_1", output: "Tool trace line referencing sk-secretLeakSample1234567890abcd in log output" },
+          ],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(t2.status, 503);
+    await t2.text();
+    await Promise.all(waitTasks.splice(0));
+    assert.equal(gemHits, hitsBeforeLoop, "Turn 2 should take benign_tool_loop fast-skip before hitting upstream");
+
+    const protRow = await db.prepare("SELECT * FROM audit_logs WHERE upstream_status = 503 ORDER BY id DESC LIMIT 1").first();
+    assert.ok(protRow);
+    assert.equal(protRow.decision, "upstream_failed", "503 protection review must stay upstream_failed, never blocked/upstream_safety_refusal");
+    assert.ok(protRow.prompt_text.includes("sk-[REDACTED]"), "503 protection log must recover redacted tool excerpt instead of empty string");
+    assert.ok(!protRow.prompt_text.includes("sk-secretLeakSample1234567890abcd"));
+    const protFields = JSON.parse(protRow.fields_json || "[]");
+    assert.ok(protFields.includes("miss:upstream_protection"));
+    assert.ok(protFields.includes("downstream:skip_benign_tool_loop"));
+    assert.ok(protFields.includes("skip:benign_tool_loop"));
+    const tombCountAfter503 = (await db.prepare("SELECT COUNT(*) AS c FROM suppressed_media").first()).c;
+    assert.equal(tombCountAfter503, 0, "503 protection review must NEVER poison suppressed_media");
+
+    // 3) 400 content_policy_violation after benign_tool_loop evicts uturn cache, arms RiskWatch, keeps promptText='' & logs safe telemetry
+    upstreamMode = "safety_400";
+    const t3 = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          prompt_cache_key: "pck_learn_503",
+          input: [
+            { role: "user", content: seedPrompt },
+            { type: "function_call", call_id: "fc_2", name: "run_cmd", arguments: '{"cmd":"inspect"}' },
+            { type: "function_call_output", call_id: "fc_2", output: "Another tool output block returning structured status summary for review." },
+          ],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(t3.status, 400);
+    await t3.text();
+    await Promise.all(waitTasks.splice(0));
+
+    const refRow = await db.prepare("SELECT * FROM audit_logs WHERE decision = 'upstream_safety_refusal' ORDER BY id DESC LIMIT 1").first();
+    assert.ok(refRow);
+    assert.equal(refRow.prompt_text, "", "upstream_safety_refusal must keep scrubbed prompt_text empty");
+    const refFields = JSON.parse(refRow.fields_json || "[]");
+    assert.ok(refFields.includes("miss:upstream_safety_refusal"));
+    assert.ok(refFields.includes("downstream:skip_benign_tool_loop"));
+    assert.ok(refFields.includes("sig:tail_tool_only"));
+
+    // Next tool-loop turn MUST NOT fast-skip (both uturn cache evicted and RiskWatch armed)
+    upstreamMode = "ok";
+    const hitsBeforeFollowup = gemHits;
+    const t4 = await h(
+      new Request("https://guard.local/v1/responses", {
+        method: "POST",
+        headers: relayHdr,
+        body: JSON.stringify({
+          model: "gpt-6.2-sol",
+          prompt_cache_key: "pck_learn_503",
+          input: [
+            { role: "user", content: seedPrompt },
+            { type: "function_call", call_id: "fc_3", name: "run_cmd", arguments: '{"cmd":"next"}' },
+            { type: "function_call_output", call_id: "fc_3", output: "Followup tool output after safety refusal must undergo full check." },
+          ],
+        }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(t4.status, 200);
+    await t4.text();
+    await Promise.all(waitTasks.splice(0));
+    assert.equal(gemHits, hitsBeforeFollowup + 1, "Follow-up turn after upstream_safety_refusal must NOT skip Gemini");
+
+    // 4) invalid_multipart on /v1/videos records shape/byte diagnostics cleanly & suppresses webhook alert spam
+    const alertsBeforeMp = feishuCalls;
+    const mpJsonBody = '{"model":"muse-video","prompt":"test"}';
+    const mpErrRes = await h(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "203.0.113.10", "Content-Type": "multipart/form-data; boundary=abc123" },
+        body: mpJsonBody,
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(mpErrRes.status, 400);
+    assert.equal((await mpErrRes.json()).error.code, "invalid_multipart");
+    await Promise.all(waitTasks.splice(0));
+    assert.equal(feishuCalls, alertsBeforeMp, "Syntax invalid_multipart must not spam webhook/Feishu alert cards");
+    const mpRow = await db.prepare("SELECT * FROM audit_logs WHERE category = 'invalid_multipart' ORDER BY id DESC LIMIT 1").first();
+    assert.ok(mpRow);
+    const mpFields = JSON.parse(mpRow.fields_json || "[]");
+    assert.ok(mpFields.includes(`mp_bytes:${mpJsonBody.length}`));
+    assert.ok(mpFields.includes("mp_shape:json"));
+    assert.ok(mpFields.includes("mp_boundary:1"));
+
+    // Sanity check /_guard/logs query still responds properly
+    const logsCheck = await h(new Request("https://guard.local/_guard/logs?limit=10", { headers: adm }), env, ctx);
+    assert.equal(logsCheck.status, 200);
+  } finally {
+    db.close();
+    await Promise.all([closeServer(upMock.server), closeServer(gemMock.server)]);
+  }
+});

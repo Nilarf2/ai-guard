@@ -831,7 +831,7 @@ export function buildAuditRecord({
     : (Array.isArray(fields) ? fields : [])
         .filter((f) =>
           hardSuppress
-            ? /^(?:policy|uid|task|ban|risk_watch):[a-zA-Z0-9_.:#()-]{1,80}$/.test(String(f || ""))
+            ? /^(?:policy|uid|task|ban|risk_watch|miss|downstream|route|skip|up_status|sig|payload):[a-zA-Z0-9_.:#()-]{1,80}$/.test(String(f || ""))
             : Boolean(f),
         )
         .slice(0, 24)

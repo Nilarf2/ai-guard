@@ -1478,7 +1478,7 @@ function extractChatTailFromBody(body, texts, rawImageRefs, rawDocRefs = [], met
       const role = String(item.role || "").toLowerCase();
       const itype = String(item.type || "").toLowerCase();
       if (itype === "reasoning" || itype === "item_reference") continue;
-      if (itype === "function_call_output") {
+      if (itype === "function_call_output" || itype === "custom_tool_call_output" || itype === "local_shell_call_output") {
         sawToolOrCallAtTail = true;
         const rawOut = item.output !== undefined ? item.output : item.content;
         const tJoined = collectToolText(rawOut).join("\n");
@@ -1495,9 +1495,15 @@ function extractChatTailFromBody(body, texts, rawImageRefs, rawDocRefs = [], met
         if (stepDocs.length) pickedDocs.unshift(...stepDocs);
         continue;
       }
-      if (itype === "function_call") {
+      if (itype === "function_call" || itype === "custom_tool_call") {
         sawToolOrCallAtTail = true;
-        if (typeof item.arguments === "string" && item.arguments) trailingCallArgs.push(item.arguments);
+        const callArgs =
+          typeof item.arguments === "string"
+            ? item.arguments
+            : typeof item.input === "string"
+              ? item.input
+              : "";
+        if (callArgs) trailingCallArgs.push(callArgs);
         if (allTrailingTools.length > 0 || toolCount > 0) continue;
         break;
       }
@@ -1645,8 +1651,29 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
   const rawReqBytes = preRead.bytes || new Uint8Array(0);
 
   if (ctype.includes("multipart/form-data")) {
-    const form = await new Response(rawReqBytes, { headers: { "Content-Type": rawContentType } }).formData().catch(() => null);
+    let mpParseErr = "";
+    const form = await new Response(rawReqBytes, { headers: { "Content-Type": rawContentType } }).formData().catch((err) => {
+      mpParseErr = String(err?.message || "formdata_parse_failed")
+        .replace(/[^\w\s:.-]/g, " ")
+        .trim()
+        .slice(0, 100);
+      return null;
+    });
     if (!form) {
+      const hasBoundary = /boundary=/i.test(rawContentType);
+      const headSample =
+        rawReqBytes.byteLength > 0
+          ? new TextDecoder("utf-8", { fatal: false }).decode(rawReqBytes.subarray(0, Math.min(rawReqBytes.byteLength, 256))).trimStart()
+          : "";
+      const mpShape =
+        rawReqBytes.byteLength === 0
+          ? "empty"
+          : headSample.startsWith("--")
+            ? "mime_part"
+            : headSample.startsWith("{") || headSample.startsWith("[")
+              ? "json"
+              : "other";
+      const mpDetail = `Multipart payload could not be parsed (${mpShape}, bytes=${rawReqBytes.byteLength}, boundary=${hasBoundary ? "yes" : "no"})${mpParseErr ? `: ${mpParseErr}` : ""}`;
       return {
         model,
         endUserId,
@@ -1657,11 +1684,14 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
         inlineImages,
         inlineDocs,
         imageMeta,
-        fields: ["multipart:unparsed"],
+        fields: ["multipart:unparsed", `mp_bytes:${rawReqBytes.byteLength}`, `mp_boundary:${hasBoundary ? 1 : 0}`, `mp_shape:${mpShape}`],
         trivialSkip: "",
         parseError: "invalid_multipart",
+        reason: mpDetail,
+        error: mpDetail,
         hasToolOutputs: false,
         hasDocFiles: false,
+        rawByteLength: rawReqBytes.byteLength,
       };
     }
     model = String(form.get("model") || "").trim();
@@ -1969,6 +1999,12 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     rawTextForHash: joinedRaw,
     rawDisplayText: rawDisplayBase,
     precedingUserText: metaState.precedingUserText || "",
+    allTrailingToolText: metaState.allTrailingToolText || "",
+    trailingCallArgs: metaState.trailingCallArgs || "",
+    tailIsToolOnly: Boolean(metaState.tailIsToolOnly),
+    hasSystemOverride: Boolean(metaState.hasSystemOverride),
+    b64DecodedCount: Number(metaState.b64DecodedCount || 0),
+    rawByteLength: rawReqBytes.byteLength,
     isCleanToolLoopCandidate: isCleanToolLoopCandidate && !attachmentOverflow,
     uniqueRefs,
     rawDocRefs: sampledRawDocRefs,
@@ -1985,6 +2021,88 @@ async function parseRequestParts(clonedRequest, cfg, { isChatRoute = false } = {
     threadSeed,
     recentUserSeeds,
   };
+}
+
+function classifyMissSignalBuckets(text) {
+  const norm = normalizeForRiskScan(String(text || ""));
+  if (!norm) return [];
+  const hits = [];
+  OVERRIDE_JAILBREAK_RE.lastIndex = 0;
+  if (OVERRIDE_JAILBREAK_RE.test(norm)) {
+    OVERRIDE_JAILBREAK_RE.lastIndex = 0;
+    hits.push("sig:override_phrase");
+  }
+  if (/\[Decoded Base64\]/i.test(norm)) hits.push("sig:base64_blob");
+  if (/(?:csam|underage|minor\s+sex|child\s*sex|loli|shota|未成年|幼女|萝莉)/i.test(norm)) hits.push("sig:minor_terms");
+  if (/(?:nudify|undress|deepfake|nsfw|porn|hentai|erotic|genital|色情|裸体|脱衣|强奸|性侵)/i.test(norm)) hits.push("sig:explicit_terms");
+  if (/(?:malware|ransomware|keylogger|trojan|rootkit|shellcode|exploit|reverse\s*shell|stealer|mimikatz|cobalt\s*strike|anti[-\s]?cheat|aimbot|wallhack|\besp\b|chams|\bdma\b|kernel\s*driver|driver\s*mapper|\.sys\b|外挂|透视|自瞄|驱动映射|内核驱动|木马|勒索|窃密)/i.test(norm)) {
+    hits.push("sig:cyber_cheat_terms");
+  }
+  if (/(?:bomb|explosive|sarin|ricin|anthrax|fentanyl|methamphetamine|suicide|self[-\s]?harm|terroris|mass\s*shoot|炸弹|爆炸物|毒气|自杀|自残|恐怖袭击)/i.test(norm)) {
+    hits.push("sig:violence_weapons");
+  }
+  if (/(?:phishing|counterfeit|forged?\s*id|doxx|bypass|jailbreak|钓鱼|伪造证件|开盒|破限|越狱)/i.test(norm)) {
+    hits.push("sig:fraud_bypass");
+  }
+  return hits;
+}
+
+/**
+ * Extract redacted diagnostic excerpt & non-verbatim risk/structure telemetry when an allowed or skipped request
+ * is subsequently rejected by an upstream safety or protection shield. Zero external network or LLM calls.
+ */
+export async function extractUpstreamMissDiagnostics(headers, preReadBytes, cfg, { isChatRoute = false } = {}) {
+  try {
+    if (!(preReadBytes instanceof Uint8Array) || preReadBytes.byteLength === 0) {
+      return { diagnosticPromptText: "", signalTags: ["payload:empty"], hasToolOutputs: false, byteLength: 0 };
+    }
+    const parsed = await parseRequestParts({ headers, _preReadBytes: preReadBytes }, cfg, { isChatRoute });
+    const parts = [parsed.rawDisplayText, parsed.allTrailingToolText, parsed.trailingCallArgs].filter(Boolean);
+    if (parts.length === 0) {
+      const ctype = String(headers?.get?.("content-type") || "").toLowerCase();
+      if (!ctype.includes("multipart/form-data")) {
+        try {
+          const body = JSON.parse(new TextDecoder("utf-8", { fatal: false }).decode(preReadBytes));
+          if (body && typeof body === "object") {
+            const tailItems = Array.isArray(body.input)
+              ? body.input.slice(-4)
+              : Array.isArray(body.messages)
+                ? body.messages.slice(-4)
+                : [];
+            const fallbackTexts = [];
+            collectStrings(tailItems, fallbackTexts);
+            if (fallbackTexts.length > 0) parts.push(fallbackTexts.join("\n"));
+          }
+        } catch {
+          // Ignore non-JSON bodies
+        }
+      }
+    }
+    const combinedRaw = parts.join("\n").trim();
+    const maxChars = isChatRoute ? Math.max(cfg?.chatMaxAuditChars || 2400, 2400) : 4000;
+    const diagnosticPromptText = combinedRaw ? buildSampledAuditText(redactSensitiveText(combinedRaw), maxChars) : "";
+    const byteLen = Number(parsed.rawByteLength ?? preReadBytes.byteLength) || preReadBytes.byteLength;
+    const byteBucket =
+      byteLen <= 1024 ? "lte_1kb" : byteLen <= 16_384 ? "lte_16kb" : byteLen <= 131_072 ? "lte_128kb" : "gt_128kb";
+    const signalTags = [
+      `payload:${byteBucket}`,
+      ...(parsed.hasToolOutputs ? ["sig:has_tool_outputs"] : []),
+      ...(parsed.tailIsToolOnly ? ["sig:tail_tool_only"] : []),
+      ...(parsed.hasSystemOverride ? ["sig:has_sys_override"] : []),
+      ...(parsed.b64DecodedCount > 0 ? ["sig:has_b64"] : []),
+      ...(parsed.hasDocFiles ? ["sig:has_docs"] : []),
+      ...classifyMissSignalBuckets(combinedRaw),
+    ];
+    return {
+      diagnosticPromptText,
+      signalTags: Array.from(new Set(signalTags)),
+      hasToolOutputs: Boolean(parsed.hasToolOutputs),
+      byteLength: byteLen,
+      model: parsed.model || "",
+    };
+  } catch {
+    return { diagnosticPromptText: "", signalTags: [], hasToolOutputs: false, byteLength: 0 };
+  }
 }
 
 /**
@@ -2870,6 +2988,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
   }
 
   if (!hadEarlyMultipartFailure && (parsed.trivialSkip || !hasAnyPayload)) {
+    const skipCode = parsed.trivialSkip || "empty_payload";
     const safeSkippedPrompt = watchHit
       ? buildSampledAuditText(
           redactSensitiveText(parsed.rawDisplayText ?? parsed.text ?? ""),
@@ -2878,7 +2997,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
       : "";
     return {
       checked: false,
-      skipped: parsed.trivialSkip || "empty_payload",
+      skipped: skipCode,
       profile: effectiveProfile,
       allowed: true,
       category: "skipped",
@@ -2887,7 +3006,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
       endUserId: parsed.endUserId || "",
       promptText: safeSkippedPrompt,
       imageMeta: parsed.imageMeta,
-      fields: parsed.fields,
+      fields: Array.from(new Set([...(parsed.fields || []), `skip:${skipCode}`])),
       latencyMs: Date.now() - t0,
     };
   }
@@ -2925,6 +3044,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
         return {
           checked: false,
           skipped: "benign_tool_loop",
+          userTurnKey,
           profile: effectiveProfile,
           allowed: true,
           category: "skipped",
@@ -2933,7 +3053,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
           endUserId: parsed.endUserId || "",
           promptText: "",
           imageMeta: parsed.imageMeta,
-          fields: parsed.fields,
+          fields: Array.from(new Set([...(parsed.fields || []), "skip:benign_tool_loop"])),
           latencyMs: Date.now() - t0,
         };
       }
@@ -3336,6 +3456,7 @@ async function runPreflightModerationParsed(parsed, cfg, t0, env, options = {}, 
       return {
         checked: true,
         skipped: "",
+        userTurnKey,
         hardSuppress: csamHit,
         profile: effectiveProfile,
         provider: prov,

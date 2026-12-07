@@ -57,6 +57,7 @@ import {
 import {
   computeModerationDigest,
   extractAuditInput,
+  extractUpstreamMissDiagnostics,
   isChatProfile,
   parseConfig,
   readBodyWithByteLimit,
@@ -247,6 +248,21 @@ export function isAllowedUpstreamApiPath(pathname) {
 const RISK_WATCH_CAP = 2000;
 const DEFAULT_RISK_WATCH_TTL_SEC = 1800;
 const DEFAULT_RISK_WATCH_MAX_FOLLOWUPS = 15;
+
+const UPSTREAM_PROTECTION_REVIEW_RE =
+  /(?:request_protection|protection_review|未通过安全审核|尚未发送至业务上游|content_filter|policy_check|safety_shield|guardrail)/i;
+
+/**
+ * Identify non-safety HTTP 5xx/rate-gate protection shield rejections (distinct from 4xx policy refusals).
+ * These stay `upstream_failed` (never blocked or tombstoned) while capturing sanitized miss diagnostics.
+ */
+export function isUpstreamProtectionReview(httpStatus, info) {
+  const statusNum = Number(httpStatus || 0);
+  if (statusNum < 400 || info?.safetyRefusal) return false;
+  const errText = String(info?.errorMsg || "");
+  if (!errText) return false;
+  return UPSTREAM_PROTECTION_REVIEW_RE.test(errText);
+}
 
 /**
  * Determine whether a request's verdict enters the grey-zone or blocked state,
@@ -1554,7 +1570,8 @@ export function createGuardHandler() {
               writeD1: true,
             }),
           ];
-          if (!verdict.banned) {
+          const isClientSyntaxError = verdict.parseError === "invalid_multipart" || verdict.parseError === "invalid_json";
+          if (!verdict.banned && !isClientSyntaxError) {
             alertTasks.push(
               sendWebhookAlert(effectiveEnv, verdict, url.pathname),
               sendFeishuAlertCard(effectiveEnv, runtimeState, {
@@ -1761,14 +1778,51 @@ export function createGuardHandler() {
             fields.push(`task:${info.taskId}`);
           }
           const upstreamFailed = upstreamRes.status >= 400 || Boolean(info?.failed);
+          const protectionReview = Boolean(upstreamFailed && isUpstreamProtectionReview(upstreamRes.status, info));
           const finalDecision = upstreamFailed
             ? info?.safetyRefusal
               ? "upstream_safety_refusal"
               : "upstream_failed"
             : auditPending.decision;
+          const isDownstreamPassUpstreamReject = Boolean(
+            upstreamFailed && (finalDecision === "upstream_safety_refusal" || protectionReview),
+          );
+          let missDiag = null;
+          if (isDownstreamPassUpstreamReject) {
+            const dsTag = v.skipped
+              ? `downstream:skip_${String(v.skipped).replace(/[^a-z0-9_]/gi, "_").slice(0, 32)}`
+              : `downstream:safe_${Math.round(Number(v.score || 0) * 100)}`;
+            const missTag =
+              finalDecision === "upstream_safety_refusal" ? "miss:upstream_safety_refusal" : "miss:upstream_protection";
+            const prioTags = [missTag, dsTag, `route:${route.alias}`, `up_status:${upstreamRes.status}`];
+            if (preReadBytes && preReadBytes.byteLength > 0) {
+              missDiag = await extractUpstreamMissDiagnostics(request.headers, preReadBytes, cfg, { isChatRoute }).catch(
+                () => null,
+              );
+              if (missDiag?.signalTags?.length) {
+                prioTags.push(...missDiag.signalTags);
+              }
+            }
+            for (const tag of [...prioTags].reverse()) {
+              if (!fields.includes(tag)) fields.unshift(tag);
+            }
+            if (finalDecision === "upstream_safety_refusal" && v.userTurnKey && memoryCache instanceof Map) {
+              memoryCache.delete(v.userTurnKey);
+            }
+          }
           const ambiguousUpstreamError = Boolean(upstreamFailed && !info?.parsedJson);
+          const mergedScores =
+            missDiag?.signalTags?.length && finalDecision === "upstream_safety_refusal"
+              ? { ...(v.scores && typeof v.scores === "object" ? v.scores : {}), _miss_signals: missDiag.signalTags }
+              : missDiag?.signalTags?.length && protectionReview
+                ? { ...(v.scores && typeof v.scores === "object" ? v.scores : {}), _miss_signals: missDiag.signalTags }
+                : v.scores;
+          const recoveredPromptText =
+            protectionReview && !v.promptText && missDiag?.diagnosticPromptText ? missDiag.diagnosticPromptText : v.promptText;
           const enriched = {
             ...v,
+            ...(mergedScores ? { scores: mergedScores } : {}),
+            ...(protectionReview ? { category: v.skipped ? `protection_5xx:${v.skipped}` : "upstream_protection", promptText: recoveredPromptText } : {}),
             ...(finalDecision === "upstream_safety_refusal"
               ? { category: "upstream_safety_refusal", hardSuppress: true, suppressMedia: true, promptText: "", previewImages: [] }
               : {}),
