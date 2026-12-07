@@ -751,26 +751,17 @@ async function persistAuditEntry({
   const tokenHint = await maskTokenHint(request.headers);
   const suppressMedia = shouldSuppressAuditMedia(verdict, decision, env);
   const hardSuppressRecord = isHardSuppressedAudit(verdict, decision, env);
-  if (hardSuppressRecord) {
-    let shas = [];
-    let promptHashes = [];
-    if (verdict?.category === "suppressed_policy_hash" && Array.isArray(verdict?.suppressedMatchedKeys)) {
-      for (const mk of verdict.suppressedMatchedKeys) {
-        const s = String(mk || "").trim().toLowerCase();
-        if (!s) continue;
-        if (s.startsWith("prompt:")) promptHashes.push(s.slice(7));
-        else shas.push(s);
-      }
-    } else {
-      for (const im of verdict?.imageMeta || []) {
-        if (im?.sha256) shas.push(im.sha256);
-      }
-      for (const im of verdict?.previewImages || []) {
-        if (im?.sha256) shas.push(im.sha256);
-        if (im?.fullSha256) shas.push(im.fullSha256);
-      }
-      if (verdict?.promptHash) promptHashes.push(verdict.promptHash);
+  if (hardSuppressRecord && verdict?.category !== "suppressed_policy_hash") {
+    const shas = [];
+    const promptHashes = [];
+    for (const im of verdict?.imageMeta || []) {
+      if (im?.sha256) shas.push(im.sha256);
     }
+    for (const im of verdict?.previewImages || []) {
+      if (im?.sha256) shas.push(im.sha256);
+      if (im?.fullSha256) shas.push(im.fullSha256);
+    }
+    if (verdict?.promptHash) promptHashes.push(verdict.promptHash);
     await suppressMediaHashes(
       env,
       memoryImages,

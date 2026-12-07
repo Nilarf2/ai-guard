@@ -4933,6 +4933,25 @@ test("Round 3 Max audit PoC regressions: mixed-case multipart, gzip upstream, se
     );
     assert.equal(retryAfter503.status, 200);
     await Promise.all(waitTasks.splice(0));
+
+    // Tombstone hits (suppressed_policy_hash) must NOT renew created_at or resurrect DB-deleted tombstones
+    const imgBHexRow = await db.prepare("SELECT sha256, created_at FROM suppressed_media LIMIT 1").first();
+    assert.ok(imgBHexRow?.sha256, "Expected suppressed_media row from Image B refusal");
+    await db.prepare("DELETE FROM suppressed_media WHERE sha256 = ?").bind(imgBHexRow.sha256).run();
+    const hitInMemTombstone = await h1(
+      new Request("https://guard.local/v1/videos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer sk-tenant-one-123456" },
+        body: JSON.stringify({ model: "muse-video", prompt: "Retry after DB delete while isolate memory holds key", input_reference: uriB }),
+      }),
+      env,
+      ctx,
+    );
+    assert.equal(hitInMemTombstone.status, 400);
+    assert.equal((await hitInMemTombstone.json()).error.category, "suppressed_policy_hash");
+    await Promise.all(waitTasks.splice(0));
+    const resurrectedRow = await db.prepare("SELECT sha256 FROM suppressed_media WHERE sha256 = ?").bind(imgBHexRow.sha256).first();
+    assert.equal(resurrectedRow, null, "suppressed_policy_hash hit must never resurrect DB-deleted suppressed_media row");
   } finally {
     db.close();
     await Promise.all([closeServer(nodeProxy), closeServer(upMock.server), closeServer(gemMock.server), closeServer(oaiModMock.server)]);
